@@ -42,6 +42,7 @@ class LLMResponse:
     tool_calls: list[ToolCall] = field(default_factory=list)
     tokens_in: int = 0           # includes cached input tokens (it is the context size)
     tokens_out: int = 0          # includes reasoning tokens where the provider reports them
+    tokens_cached: int = 0       # input tokens served from the provider's prompt cache
     stop: str = ""
     native: Any = None
 
@@ -79,8 +80,9 @@ class LLMClient:
     def __init__(self, provider: str, model: str, base_url: str = "", api_key: str = "",
                  price_in_per_m: float = 0.0, price_out_per_m: float = 0.0,
                  effort_extra: dict | None = None, body_extra: dict | None = None,
-                 max_output_tokens: int = 16_000, timeout: int = 600, retries: int = 4,
-                 anthropic_cache: bool = True):
+                 max_output_tokens: int = 16_000, timeout: int = 600,
+                 retry_waits: tuple = (5, 15, 30, 60, 120), anthropic_cache: bool = True,
+                 on_usage=None):
         if provider not in DEFAULT_ENV:
             raise LLMError(f"unknown provider {provider!r}; use openai, anthropic or gemini")
         self.provider, self.model = provider, model
@@ -90,7 +92,8 @@ class LLMClient:
         self.effort_extra = effort_extra or {}
         self.body_extra = body_extra or {}
         self.max_output_tokens = max_output_tokens
-        self.timeout, self.retries = timeout, retries
+        self.timeout, self.retry_waits = timeout, tuple(retry_waits)
+        self.on_usage = on_usage     # called as on_usage(model, tokens_in, tokens_out, tokens_cached)
         self.anthropic_cache = anthropic_cache
 
     # ------------------------------------------------------------------ construction
@@ -112,33 +115,40 @@ class LLMClient:
 
     # ------------------------------------------------------------------ public call
     def chat(self, system: str, messages: list[dict], tools: list[dict] | None = None,
-             effort: str = "medium") -> LLMResponse:
+             effort: str = "medium", timeout: float | None = None) -> LLMResponse:
         extra = {**self.body_extra, **self.effort_extra.get(effort, {})}
         build = {"openai": self._openai, "anthropic": self._anthropic, "gemini": self._gemini}[self.provider]
         url, headers, body, parse = build(system, _coalesce(messages), tools or [], extra)
-        return parse(self._post(url, headers, body))
+        r = parse(self._post(url, headers, body, timeout or self.timeout))
+        if self.on_usage:
+            self.on_usage(self.model, r.tokens_in, r.tokens_out, r.tokens_cached)
+        return r
 
     # ------------------------------------------------------------------ transport
-    def _post(self, url: str, headers: dict, body: dict) -> dict:
+    def _post(self, url: str, headers: dict, body: dict, timeout: float) -> dict:
         data = json.dumps(body).encode()
-        last = ""
-        for attempt in range(self.retries):
+        last, attempts = "", len(self.retry_waits) + 1
+        for attempt in range(attempts):
             req = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json", **headers})
+            delay = self.retry_waits[attempt] if attempt < len(self.retry_waits) else 0
             try:
-                with urllib.request.urlopen(req, timeout=self.timeout) as resp:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
                     return json.loads(resp.read().decode())
             except urllib.error.HTTPError as e:
                 text = e.read().decode("utf-8", "ignore")[:500]
                 last = f"HTTP {e.code}: {text}"
-                if e.code not in RETRY_STATUS:
+                if e.code not in RETRY_STATUS:       # e.g. 400: retrying the same request cannot help
                     raise LLMError(last) from None
-                delay = float(e.headers.get("Retry-After") or min(2 ** attempt * 2, 30))
+                try:
+                    delay = float(e.headers.get("Retry-After") or delay)
+                except ValueError:
+                    pass
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as e:
                 last = repr(e)
-                delay = min(2 ** attempt * 2, 30)
-            time.sleep(delay)
-        raise LLMError(f"request failed after {self.retries} attempts: {last}")
+            if attempt < attempts - 1:
+                time.sleep(delay)
+        raise LLMError(f"request failed after {attempts} attempts: {last}")
 
     # ------------------------------------------------------------------ OpenAI chat completions
     def _openai(self, system, messages, tools, extra):
@@ -175,8 +185,10 @@ class LLMClient:
                     args = {"_raw": c["function"]["arguments"]}
                 calls.append(ToolCall(c["id"], c["function"]["name"], args))
             u = d.get("usage") or {}
-            return LLMResponse(msg.get("content") or "", calls, u.get("prompt_tokens", 0),
-                               u.get("completion_tokens", 0), ch.get("finish_reason") or "", None)
+            cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
+            return LLMResponse(text=msg.get("content") or "", tool_calls=calls,
+                               tokens_in=u.get("prompt_tokens", 0), tokens_out=u.get("completion_tokens", 0),
+                               tokens_cached=cached, stop=ch.get("finish_reason") or "")
 
         base = self.base_url
         return f"{base}/chat/completions", {"Authorization": f"Bearer {self.api_key}"}, body, parse
@@ -236,8 +248,10 @@ class LLMClient:
             u = d.get("usage") or {}
             tin = (u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
                    + u.get("cache_read_input_tokens", 0))
-            return LLMResponse("".join(text), calls, tin, u.get("output_tokens", 0),
-                               d.get("stop_reason") or "", [self._clean_block(b) for b in d["content"]])
+            return LLMResponse(text="".join(text), tool_calls=calls, tokens_in=tin,
+                               tokens_out=u.get("output_tokens", 0),
+                               tokens_cached=u.get("cache_read_input_tokens", 0), stop=d.get("stop_reason") or "",
+                               native=[self._clean_block(b) for b in d["content"]])
 
         base = self.base_url
         url = f"{base}/messages" if base.endswith("/v1") else f"{base}/v1/messages"
@@ -302,9 +316,10 @@ class LLMClient:
                 elif "text" in p and not p.get("thought"):
                     text.append(p["text"])
             u = d.get("usageMetadata") or {}
-            return LLMResponse("".join(text), calls, u.get("promptTokenCount", 0),
-                               u.get("candidatesTokenCount", 0) + u.get("thoughtsTokenCount", 0),
-                               cand.get("finishReason", ""), parts)
+            return LLMResponse(text="".join(text), tool_calls=calls, tokens_in=u.get("promptTokenCount", 0),
+                               tokens_out=u.get("candidatesTokenCount", 0) + u.get("thoughtsTokenCount", 0),
+                               tokens_cached=u.get("cachedContentTokenCount", 0),
+                               stop=cand.get("finishReason", ""), native=parts)
 
         base = self.base_url
         if base.endswith("/v1beta") or base.endswith("/v1"):
