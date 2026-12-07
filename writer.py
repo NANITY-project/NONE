@@ -3,35 +3,55 @@
 One controller step = one burst of model turns (up to cfg.max_tool_turns) ending when the model stops
 calling tools. The controller then runs the full check suite and sends failures back via `inbox`.
 Context is append-only (stable prefix, so cached-input discounts apply) and is compacted only when the
-last request exceeded cfg.context_limit_tokens.
+last request exceeded cfg.context_limit_tokens, or when the endpoint says the context is full.
+
+Optional hooks make it usable against a remote task container:
+  post_step    called after every step (the entry point uses it to copy deliverables back for the checks)
+  time_left    seconds left before the task deadline, or None; the step stops early when it runs low
 """
 from __future__ import annotations
 
 import hashlib
 import json
+import re
+from typing import Callable
 
 from .config import Config
 from .controller import StepInput, StepOutput
 from .llm import LLMClient, LLMError
 from .prompt import Context
-from .tools import Toolbox
 
 MAX_CONSECUTIVE_LLM_ERRORS = 3
+MAX_NUDGES = 3
+STOP_MARGIN_SEC = 240           # stop starting model calls this close to the deadline
+CONTEXT_FULL = re.compile(r"context.?(length|window)|prompt is too long|maximum prompt length"
+                          r"|exceed[^.]{0,40}(token|context)", re.I)
+CUT_KEEP = 1000                 # characters an old tool result keeps once the context is full
+CUT_STOPS = {"length", "max_tokens", "MAX_TOKENS"}
 
 
 class LLMWriter:
-    def __init__(self, client: LLMClient, toolbox: Toolbox, cfg: Config, prefix: str):
+    def __init__(self, client: LLMClient, toolbox, cfg: Config, prefix: str,
+                 post_step: Callable[[], None] | None = None,
+                 time_left: Callable[[], float | None] | None = None,
+                 display_files: list[str] | None = None):
         self.client, self.tools, self.cfg = client, toolbox, cfg
         self.ctx = Context(prefix=prefix)
+        self.post_step, self.time_left = post_step, time_left
+        self.display_files = display_files   # deliverable names as the model should see them
         self.first = True
         self.last_in = 0
         self.llm_errors = 0
+        self.last_text = ""          # the model's latest prose, used as the final message
         self._compacted = False
 
     # ------------------------------------------------------------------ context handling
     def _maybe_compact(self, ledger: str) -> None:
         if self.last_in <= self.cfg.context_limit_tokens or not self.ctx.messages:
             return
+        self._compact(ledger)
+
+    def _compact(self, ledger: str) -> None:
         users = [i for i, m in enumerate(self.ctx.messages) if m["role"] == "user"]
         if not users:
             return
@@ -42,14 +62,23 @@ class LLMWriter:
         self.last_in = 0
         self._compacted = True
 
+    def _shorten(self) -> bool:
+        """Cut long old tool results (the endpoint said the context is full)."""
+        cut = False
+        for m in self.ctx.messages:
+            if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP:
+                m["content"] = m["content"][:CUT_KEEP] + "\n[... cut to save context; run the tool again if needed]"
+                cut = True
+        return cut
+
     def _turn_message(self, inp: StepInput) -> str:
         parts: list[str] = []
         if self._compacted and inp.ledger:
             parts.append(inp.ledger)
         self._compacted = False
         if self.first:
-            req = ", ".join(self.cfg.required_files) or "(none listed)"
-            parts.append(f"Begin the task. Required deliverables: {req}. Task files are under ./task/.")
+            req = ", ".join(self.display_files or self.cfg.required_files) or "(see the task)"
+            parts.append(f"Begin the task. Required deliverables: {req}.")
             self.first = False
         elif inp.inbox:
             parts.append("Automated check results after your last step:\n" + "\n".join(f"- {x}" for x in inp.inbox))
@@ -60,15 +89,33 @@ class LLMWriter:
 
     # ------------------------------------------------------------------ the step
     def step(self, inp: StepInput) -> StepOutput:
+        try:
+            return self._step(inp)
+        finally:
+            if self.post_step:
+                self.post_step()
+
+    def _step(self, inp: StepInput) -> StepOutput:
         self._maybe_compact(inp.ledger)
         self.ctx.append("user", self._turn_message(inp))
         tokens, cost, sigs, texts = 0, 0.0, [], []
-        claims_done = False
+        claims_done, nudges, overflow_retries = False, 0, 0
         for _ in range(self.cfg.max_tool_turns):
+            left = self.time_left() if self.time_left else None
+            if left is not None and left < STOP_MARGIN_SEC:
+                texts.append("(stopped: time is nearly up)")
+                break
+            call_timeout = None if left is None else max(left - 120, 30)
             try:
-                resp = self.client.chat(self.ctx.prefix, self.ctx.messages, self.tools.specs(), effort=inp.effort)
+                resp = self.client.chat(self.ctx.prefix, self.ctx.messages, self.tools.specs(),
+                                        effort=inp.effort, timeout=call_timeout)
                 self.llm_errors = 0
             except LLMError as e:
+                if CONTEXT_FULL.search(str(e)) and overflow_retries < 2:
+                    overflow_retries += 1
+                    self._shorten()
+                    self._compact(inp.ledger)
+                    continue
                 self.llm_errors += 1
                 if self.llm_errors >= MAX_CONSECUTIVE_LLM_ERRORS:
                     raise
@@ -80,9 +127,17 @@ class LLMWriter:
             self.ctx.messages.append(resp.assistant_message())
             if resp.text:
                 texts.append(resp.text)
+                self.last_text = resp.text
             if not resp.tool_calls:
+                cut_off = resp.stop in CUT_STOPS
+                if (cut_off or not resp.text.strip()) and nudges < MAX_NUDGES:   # truncated or empty reply
+                    nudges += 1
+                    self.ctx.append("user", "Your reply was cut off; continue where it stopped." if cut_off
+                                    else "Continue the task, and finish with your summary.")
+                    continue
                 claims_done = True
                 break
+            nudges = 0
             for c in resp.tool_calls:
                 result = self.tools.run(c.name, c.args)
                 sigs.append(f"{c.name}:{json.dumps(c.args, sort_keys=True)}")
