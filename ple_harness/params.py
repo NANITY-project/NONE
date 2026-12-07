@@ -48,6 +48,19 @@ class ParamStore:
         self.save()
         return changed
 
+    def reload(self) -> bool:
+        """Re-read params.json after a tool wrote to it. False if the file is not valid JSON
+        (the last good in-memory copy is kept, so one bad edit cannot wipe the store)."""
+        if not self.path.exists():
+            return True
+        try:
+            data = json.loads(self.path.read_text())
+        except json.JSONDecodeError:
+            return False
+        if isinstance(data, dict):
+            self._data = data
+        return isinstance(data, dict)
+
     def save(self) -> None:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.path.write_text(json.dumps(self._data, indent=2, sort_keys=True))

@@ -32,4 +32,4 @@ async def solve(session):
 
 
 if __name__ == "__main__":
-    taskbridge.run(solve)s
+    taskbridge.run(solve)

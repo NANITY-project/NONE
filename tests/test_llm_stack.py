@@ -236,7 +236,7 @@ class ScriptedClient:
     def cost(self, r):
         return 0.01
 
-    def chat(self, system, messages, tools=None, effort="medium"):
+    def chat(self, system, messages, tools=None, effort="medium", **kw):
         self.calls.append((system[:20], [dict(m) for m in messages]))
         if system.startswith("You are the Tester"):
             return LLMResponse(text=json.dumps(self.checklist), tokens_in=10, tokens_out=10)
@@ -256,7 +256,7 @@ def test_extract_checklist_retries_on_garbage():
     class C(ScriptedClient):
         n = 0
 
-        def chat(self, system, messages, tools=None, effort="medium"):
+        def chat(self, system, messages, tools=None, effort="medium", **kw):
             C.n += 1
             return LLMResponse(text="not json" if C.n == 1 else '[{"text": "x"}]', tokens_in=1, tokens_out=1)
 
