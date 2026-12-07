@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from .checks import CheckContext, CheckResult, Registry
-from .instructions import PLANNER_SYSTEM, TESTER_SYSTEM
+from .instructions import PLANNER_SYSTEM, TESTER_REMOTE_SYSTEM, TESTER_SYSTEM
 from .llm import LLMClient, LLMError
 
 
@@ -43,7 +43,7 @@ def parse_json_block(text: str) -> Any:
 
 def normalise_checklist(raw: Any) -> list[dict]:
     if isinstance(raw, dict):
-        raw = raw.get("items") or raw.get("checklist") or []
+        raw = raw.get("items") or raw.get("checklist") or raw.get("constraints") or []
     if not isinstance(raw, list):
         raise ValueError("checklist is not a list")
     items, seen = [], set()
@@ -82,6 +82,47 @@ def extract_checklist(client: LLMClient, spec_text: str, required_files: list[st
     raise LLMError("Tester did not return a usable checklist")
 
 
+MAX_EXPLORE_TURNS = 25
+EXPLORE_RESULT_CHARS = 8000
+
+
+def explore_and_extract(client: LLMClient, toolbox, instruction: str, effort: str = "high",
+                        max_turns: int = MAX_EXPLORE_TURNS) -> tuple[list[str], list[dict], int, float]:
+    """Remote-mode Tester: explore the project files with read-only tools, then return
+    (deliverable paths, checklist items, tokens, cost). Fresh context, never sees a design."""
+    msgs: list[dict] = [{"role": "user", "content": f"TASK\n\n{instruction}"}]
+    tokens, cost = 0, 0.0
+    tools = toolbox.specs()
+    for _ in range(max_turns):
+        r = client.chat(TESTER_REMOTE_SYSTEM, msgs, tools, effort=effort)
+        tokens, cost = tokens + r.tokens_in + r.tokens_out, cost + client.cost(r)
+        msgs.append(r.assistant_message())
+        if not r.tool_calls:
+            break
+        for c in r.tool_calls:
+            out = toolbox.run(c.name, c.args)[:EXPLORE_RESULT_CHARS]
+            msgs.append({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out})
+    else:
+        msgs.append({"role": "user", "content": "Stop exploring now and return the JSON object."})
+        r = client.chat(TESTER_REMOTE_SYSTEM, msgs, [], effort=effort)
+        tokens, cost = tokens + r.tokens_in + r.tokens_out, cost + client.cost(r)
+        msgs.append(r.assistant_message())
+    for attempt in range(2):
+        try:
+            data = parse_json_block(msgs[-1].get("content", ""))
+            items = normalise_checklist(data)
+            dl = data.get("deliverables", []) if isinstance(data, dict) else []
+            return [str(d) for d in dl if isinstance(d, str) and d.strip()], items, tokens, cost
+        except ValueError as e:
+            if attempt:
+                break
+            msgs.append({"role": "user", "content": f"That was not usable ({e}). Return ONLY the JSON object."})
+            r = client.chat(TESTER_REMOTE_SYSTEM, msgs, [], effort=effort)
+            tokens, cost = tokens + r.tokens_in + r.tokens_out, cost + client.cost(r)
+            msgs.append(r.assistant_message())
+    raise LLMError("Tester did not return a usable checklist")
+
+
 def make_plan(client: LLMClient, spec_text: str, checklist: list[dict],
               effort: str = "high") -> tuple[str, int, float]:
     brief = "\n".join(f"- {c['id']} ({'hard' if c['hard'] else 'soft'}): {c['text']}" for c in checklist)
@@ -92,7 +133,7 @@ def make_plan(client: LLMClient, spec_text: str, checklist: list[dict],
 
 # ------------------------------------------------------------------ verifiers -> checks
 def run_verifier(script: Path, workdir: Path, params_path: Path, timeout: int) -> CheckResult:
-    env = {**os.environ, "PLE_PARAMS": str(params_path)}
+    env = {**os.environ, "PLE_PARAMS": str(params_path), "PLE_ROOT": str(workdir)}
     try:
         p = subprocess.run([sys.executable, str(script)], cwd=workdir, env=env, capture_output=True,
                            text=True, timeout=timeout, errors="replace")
