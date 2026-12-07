@@ -275,7 +275,8 @@ def test_remote_toolbox_tools_and_param_sync(remote_env, tmp_path):
     assert tb.run("read_file", {"path": "nope"}).startswith("ERROR")
     assert "unknown tool" in tb.run("mcp_search", {"query": "pdf"})            # no MCP servers: tool not offered
     ro = RemoteToolbox(remote, None, read_only=True)
-    assert {s["name"] for s in ro.specs()} == {"bash", "read_file"}
+    from ple_harness.engines.tools import ENGINE_TOOL_NAMES, enabled
+    assert {s["name"] for s in ro.specs()} == {"bash", "read_file"} | (ENGINE_TOOL_NAMES if enabled() else set())   # engines are read-only helpers
     assert "unknown tool" in ro.run("write_file", {"path": "z", "content": "x"})
 
 

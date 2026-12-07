@@ -17,6 +17,7 @@ import shlex
 from pathlib import Path
 from typing import Any
 
+from .engines.tools import ENGINE_TOOL_NAMES, EngineTools
 from .params import ParamStore
 
 REMOTE_PARAMS = "/tmp/ple_params.json"
@@ -179,7 +180,7 @@ MCP_SPECS = [
     _spec("mcp_call", "Call one application tool (name from mcp_search) with arguments as a JSON object text.",
           {"tool": {"type": "string"}, "arguments_json": {"type": "string"}}, ["tool", "arguments_json"]),
 ]
-READONLY = {"bash", "read_file", "mcp_search", "mcp_describe", "mcp_call"}
+READONLY = {"bash", "read_file", "mcp_search", "mcp_describe", "mcp_call"} | ENGINE_TOOL_NAMES
 
 
 class RemoteToolbox:
@@ -187,10 +188,22 @@ class RemoteToolbox:
 
     def __init__(self, remote: Remote, params: ParamStore | None = None, read_only: bool = False):
         self.remote, self.params, self.read_only = remote, params, read_only
+        self.engines = EngineTools(fetch=self._fetch_local)
+        self._n_fetched = 0
 
     def specs(self) -> list[dict]:
-        specs = BASE_SPECS + (MCP_SPECS if self.remote.has_mcp else [])
+        specs = BASE_SPECS + (MCP_SPECS if self.remote.has_mcp else []) + self.engines.specs()
         return [s for s in specs if s["name"] in READONLY] if self.read_only else specs
+
+    def _fetch_local(self, path: str) -> Path:
+        """Copy a file from the task container so an engine (running here) can open it."""
+        data = self.remote.read(path)             # always re-read: the Writer may have regenerated the file
+        if not data:
+            raise FileNotFoundError(path)
+        self._n_fetched += 1
+        dest = self.engines.make_tmp() / f"f{self._n_fetched}{Path(path).suffix or '.bin'}"
+        dest.write_bytes(data)
+        return dest
 
     # ------------------------------------------------------------------ params live in both places
     def init_params(self) -> None:
@@ -224,6 +237,8 @@ class RemoteToolbox:
         if name not in allowed:
             return f"ERROR: unknown tool {name!r}"
         try:
+            if name in ENGINE_TOOL_NAMES:
+                return self.engines.run(name, args)
             fn = {"bash": self._bash, "read_file": self._read, "write_file": self._write,
                   "set_param": self._set_param, "mcp_search": self._mcp_search,
                   "mcp_describe": self._mcp_describe, "mcp_call": self._mcp_call}[name]

@@ -11,6 +11,7 @@ import os
 import subprocess
 from pathlib import Path
 
+from .engines.tools import ENGINE_TOOL_NAMES, EngineTools
 from .params import ParamStore
 
 STATE_DIR = ".ple"
@@ -46,9 +47,10 @@ class Toolbox:
         self.workdir = Path(workdir).resolve()
         self.params = params
         self.bash_timeout = bash_timeout
+        self.engines = EngineTools(fetch=self._safe)
 
     def specs(self) -> list[dict]:
-        return TOOL_SPECS
+        return TOOL_SPECS + self.engines.specs()
 
     # ------------------------------------------------------------------ helpers
     def _safe(self, rel: str) -> Path:
@@ -65,6 +67,8 @@ class Toolbox:
     # ------------------------------------------------------------------ dispatch
     def run(self, name: str, args: dict) -> str:
         try:
+            if name in ENGINE_TOOL_NAMES:
+                return self.engines.run(name, args)
             fn = {"bash": self._bash, "read_file": self._read, "write_file": self._write,
                   "set_param": self._set_param}.get(name)
             if fn is None:

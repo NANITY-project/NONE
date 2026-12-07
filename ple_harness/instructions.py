@@ -1,4 +1,24 @@
 """System prompts for the four model roles. Plain strings so they are easy to ablate."""
+import os
+
+# The engines (ple_harness.engines) are switched off with PLE_ENGINES=0: the prompts then say nothing about them.
+_ENGINES_ON = os.environ.get("PLE_ENGINES", "1").strip().lower() not in ("0", "false", "no", "off")
+
+_ENGINES_WRITER = """- ENGINES: engine_search / engine_call give you tested calculators (structural, civil, electrical, mechanical, units,
+  margins) and CAD geometry checks (dimension deviation to the millimetre, clearances, clashes, DXF and STL measurement),
+  plus method cards that say which calculators to use in which situation. Use them for every non-trivial calculation,
+  unit conversion, table selection and clearance instead of mental arithmetic. They hold formulas only: take table values
+  (ampacities, wind and seismic factors, soil parameters, roughness, standard sizes) and the edition of each standard
+  from the task's own documents, and pass them in. Re-check a result's unit and magnitude before you use it.
+""" if _ENGINES_ON else ""
+
+_ENGINES_VERIFIER = """- Verifiers may also import the engines for an independent recomputation:
+  import sys, os; sys.path.insert(0, os.environ["PLE_HARNESS_ROOT"])
+  from ple_harness.engines import value, output, require, EngineError
+  e.g. value("three_phase_current", p_w=..., v_ll=..., pf=...) returns a number; require(name, **inputs)["value"] likewise;
+  output(name, key, **inputs) returns a named secondary result. Use them to recompute from the task's inputs and the
+  deliverable's stated numbers, and compare. Engines hold formulas only, never code tables: read tables from the task.
+""" if _ENGINES_ON else ""
 
 _CONTRACT = """Verifier contract (a verifier is optional; use null when a script cannot decide the item):
 - Python 3, standard library plus pint and openpyxl only. It runs in a different container from the deliverables:
@@ -11,7 +31,7 @@ _CONTRACT = """Verifier contract (a verifier is optional; use null when a script
   script and report passed=false with detail "calibration failed" if it disagrees by more than 1%.
 - Do not write verifiers that merely check a file exists (the harness already does that).
 - Keep each verifier under 80 lines and under 10 seconds.
-Cover every distinct constraint once. Do not invent constraints that are not in the task or its files.
+""" + _ENGINES_VERIFIER + """Cover every distinct constraint once. Do not invent constraints that are not in the task or its files.
 """
 
 
@@ -30,7 +50,7 @@ Rules:
   plainly in your reply instead of working around it.
 - Do not repeat anything listed under TRIED AND FAILED.
 - Be economical: do plumbing with short commands, spend thought on design decisions and constraint reasoning.
-- When you think everything is complete, stop calling tools and reply with a two-line summary.
+""" + _ENGINES_WRITER + """- When you think everything is complete, stop calling tools and reply with a two-line summary.
 """
 
 TESTER_SYSTEM = """You are the Tester. You see the task specification and standards, and you have NOT seen any design.
