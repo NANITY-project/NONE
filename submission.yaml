@@ -1,0 +1,10 @@
+name: nanity-ple
+model_api: google-cloud/gemma-4-26b       # local run on your own server: openai-compatible/<served-name>, see README
+install: >-
+  uv venv --python 3.12 /opt/harness/venv
+  && uv pip install --python /opt/harness/venv/bin/python -r {src}/requirements.txt
+serve: /opt/harness/venv/bin/python {src}/serve.py
+env:
+  REASONING_EFFORT: "high"
+  MAX_OUTPUT_TOKENS: "16000"
+  COMPACT_AT_TOKENS: "90000"
