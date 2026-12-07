@@ -9,6 +9,7 @@ Nothing here names a task, a discipline or a file: everything comes from the tas
 from __future__ import annotations
 
 import json
+import shlex
 from pathlib import Path
 
 from .assumptions import AssumptionStore
@@ -36,6 +37,23 @@ class RemoteController(Controller):
     def restore(self, tag: str) -> None:
         super().restore(tag)
         self.mirror.push(self.remote_paths)
+
+
+def split_deliverables(remote: Remote, paths: list[str]) -> tuple[list[str], list[str]]:
+    """(files, directories). Some tasks deliver a whole folder (a trailing '/', or a folder that already
+    exists). Folders are never mirrored or required by the local manifest check: they stay in the task
+    container, where they are graded, and are only named in the final message."""
+    dirs = {p for p in paths if p.endswith("/")}
+    rest = [p for p in paths if p not in dirs]
+    if rest:
+        cmd = "for p in " + " ".join(shlex.quote(p) for p in rest) + '; do [ -d "$p" ] && printf "%s\\n" "$p"; done; true'
+        try:
+            dirs |= {line for line in remote.exec(cmd, 30)[1].splitlines() if line in rest}
+        except remote.fatal:
+            raise
+        except Exception:
+            pass
+    return [p for p in paths if p not in dirs], [p for p in paths if p in dirs]
 
 
 def _brief(checklist: list[dict]) -> str:
@@ -75,6 +93,7 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
         remote.log(f"Tester failed, continuing without a checklist: {e}"[:500])
         deliverables, checklist = [], []
     deliverables = [remote.abspath(d) for d in deliverables]
+    files, _dirs = split_deliverables(remote, deliverables)
     (state / "checklist.json").write_text(json.dumps({"deliverables": deliverables, "items": checklist}, indent=2))
 
     plan_text = ""
@@ -85,7 +104,7 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
         except LLMError as e:
             remote.log(f"Planner failed, continuing without a plan: {e}"[:300])
 
-    cfg.required_files = cfg.deliverables = [Mirror.local_rel(d) for d in deliverables]
+    cfg.required_files = cfg.deliverables = [Mirror.local_rel(d) for d in files]
     registry = Registry()
     register_checklist(registry, checklist, state, params.path, cfg.verifier_timeout)
 
@@ -104,17 +123,17 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
     writer_box: dict = {}
 
     def after_step() -> None:
-        mirror.pull(deliverables)
+        mirror.pull(files)
         remote.set_final(writer_box["w"].last_text)
 
     writer = LLMWriter(client, writable, cfg, prefix, post_step=after_step, time_left=remote.time_left,
                        display_files=deliverables)
     writer_box["w"] = writer
     spec = instruction + (f"\n\nCONSTRAINT CHECKLIST\n{_brief(checklist)}" if checklist else "")
-    auditor = LLMAuditor(client, root, spec, cfg.deliverables, cfg) if checklist and deliverables else None
+    auditor = LLMAuditor(client, root, spec, cfg.deliverables, cfg) if checklist and files else None
     ctrl = RemoteController(root, cfg, params, registry, writer, auditor=auditor,
                             assumptions=AssumptionStore(state / "assumptions.json"),
-                            mirror=mirror, remote_paths=deliverables)
+                            mirror=mirror, remote_paths=files)
     ctrl.budget.add(spent_tokens, spent_cost)
     try:
         rep = ctrl.run("design")
