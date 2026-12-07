@@ -27,7 +27,11 @@ import websockets
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-import local_kit  # setup() / grade() from the previous file
+# local_kit is optional: the integrated NONE pipeline can run without it.
+try:
+    import local_kit  # optional legacy setup()/grade() helpers
+except ImportError:
+    local_kit = None
 
 LIMITS = dict(exec_timeout_sec=600, max_output_bytes=100_000, max_write_bytes=10_000_000)
 
@@ -147,6 +151,8 @@ def cmd_run(a):
     import yaml
     task = Path(a.task_dir).resolve(); harness = Path(a.harness_dir).resolve()
     spec = yaml.safe_load((harness / "submission.yaml").read_text())
+    if local_kit is None:
+        raise SystemExit("legacy run mode requires local_kit.py; use `local_ple.py auto` for the integrated NONE pipeline")
     work = Path(a.world) / local_kit.TASK
     instr = Path(a.instruction or task / "instruction.md").read_text()
     port = a.port
@@ -195,22 +201,115 @@ def cmd_run(a):
         local_kit.grade(argparse.Namespace(task_dir=a.task_dir, world=a.world, bench="/tmp/benchmark", verbose=False))
 
 
-if __name__ == "__main__":
-    ap = argparse.ArgumentParser()
+def cmd_auto(a):
+    """Run NONE's Tester -> Planner -> Writer -> Verifier -> Auditor pipeline locally."""
+    from ple_harness.cli import run_task
+    from ple_harness.config import Config, config_from_env
+    from ple_harness.llm import LLMError
+
+    if a.env_file:
+        os.environ.update(load_env_file(a.env_file))
+    for item in (a.env or []):
+        if "=" not in item:
+            raise SystemExit(f"invalid --env value {item!r}; expected KEY=VALUE")
+        k, v = item.split("=", 1)
+        os.environ[k] = v
+    if a.model_name:
+        os.environ["MODEL_NAME"] = a.model_name
+    if a.model_base_url:
+        os.environ["MODEL_BASE_URL"] = a.model_base_url
+    if a.model_key:
+        os.environ["MODEL_API_KEY"] = a.model_key
+    if a.timeout:
+        os.environ["MAX_SECONDS"] = str(a.timeout)
+
+    cfg = Config.load(a.config) if a.config else config_from_env()
+    if a.timeout:
+        cfg.max_seconds = a.timeout
+    if a.required_file:
+        cfg.required_files = list(a.required_file)
+    if a.deliverable:
+        cfg.deliverables = list(a.deliverable)
+    if a.max_cost is not None:
+        cfg.max_cost_usd = a.max_cost
+    if a.max_tokens is not None:
+        cfg.max_tokens = a.max_tokens
+
+    if not cfg.model or cfg.model == "unset":
+        raise SystemExit("missing model: set --model-name or MODEL_NAME")
+    if not cfg.required_files:
+        print("[ple] warning: no --required-file/config required_files; manifest validation is limited")
+    task_dir = Path(a.task_dir).resolve()
+    if not task_dir.is_dir():
+        raise SystemExit(f"task directory does not exist: {task_dir}")
+    workdir = Path(a.workdir).resolve()
+    try:
+        report = run_task(cfg, task_dir, workdir, phase=a.phase,
+                          plan=not a.no_plan, audit=not a.no_audit)
+    except LLMError as e:
+        raise SystemExit(f"model access failed: {e}") from e
+    print(json.dumps(report, indent=2))
+    return 0 if report.get("stop_reason") == "clean" else 2
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(description="Local PLE runner with integrated NONE automation")
     sp = ap.add_subparsers(dest="cmd", required=True)
+
+    # Legacy evaluator-protocol mode is preserved.
     for n in ("setup", "grade", "run"):
-        s = sp.add_parser(n); s.add_argument("task_dir")
-        s.add_argument("--world", default="/app/files")
+        q = sp.add_parser(n)
+        q.add_argument("task_dir")
+        q.add_argument("--world", default="/app/files")
         if n == "run":
-            s.add_argument("harness_dir"); s.add_argument("--timeout", type=float, default=3600)
-            s.add_argument("--port", type=int, default=8765); s.add_argument("--grade", action="store_true")
-            s.add_argument("--instruction"); s.add_argument("--serve"); s.add_argument("--install")
-            s.add_argument("--no-install", action="store_true")
-            s.add_argument("--mcp", action="append"); s.add_argument("--log", default="serve.log")
-            s.add_argument("--env-file"); s.add_argument("--env", action="append", metavar="KEY=VAL")
-            s.add_argument("--model-name"); s.add_argument("--model-base-url"); s.add_argument("--model-key")
-    a = ap.parse_args()
-    if a.cmd == "run": cmd_run(a)
-    else:
-        a.bench = "/tmp/benchmark"; a.verbose = False
-        (local_kit.setup if a.cmd == "setup" else local_kit.grade)(a)
+            q.add_argument("harness_dir")
+            q.add_argument("--timeout", type=float, default=3600)
+            q.add_argument("--port", type=int, default=8765)
+            q.add_argument("--grade", action="store_true")
+            q.add_argument("--instruction")
+            q.add_argument("--serve")
+            q.add_argument("--install")
+            q.add_argument("--no-install", action="store_true")
+            q.add_argument("--mcp", action="append")
+            q.add_argument("--log", default="serve.log")
+            q.add_argument("--env-file")
+            q.add_argument("--env", action="append", metavar="KEY=VAL")
+            q.add_argument("--model-name")
+            q.add_argument("--model-base-url")
+            q.add_argument("--model-key")
+
+    # New direct mode: uses NONE locally; no WebSocket evaluator or local_kit required.
+    q = sp.add_parser("auto", help="run the integrated NONE autonomous pipeline on a local task")
+    q.add_argument("task_dir")
+    q.add_argument("--workdir", default="./ple-work")
+    q.add_argument("--config", help="NONE config.json; otherwise use environment settings")
+    q.add_argument("--timeout", type=float, default=21600)
+    q.add_argument("--phase", default="design")
+    q.add_argument("--no-plan", action="store_true")
+    q.add_argument("--no-audit", action="store_true")
+    q.add_argument("--required-file", action="append")
+    q.add_argument("--deliverable", action="append")
+    q.add_argument("--model-name")
+    q.add_argument("--model-base-url")
+    q.add_argument("--model-key")
+    q.add_argument("--env-file")
+    q.add_argument("--env", action="append", metavar="KEY=VAL")
+    q.add_argument("--max-cost", type=float)
+    q.add_argument("--max-tokens", type=int)
+
+    a = ap.parse_args(argv)
+    if a.cmd == "auto":
+        return cmd_auto(a)
+    if a.cmd == "run":
+        cmd_run(a)
+        return 0
+    if local_kit is None:
+        raise SystemExit(f"{a.cmd} mode requires local_kit.py, which is not included in this bundle")
+    a.bench = "/tmp/benchmark"
+    a.verbose = False
+    (local_kit.setup if a.cmd == "setup" else local_kit.grade)(a)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
