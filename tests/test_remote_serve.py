@@ -132,7 +132,7 @@ def test_serve_end_to_end_over_websocket(tmp_path, monkeypatch):
     report = work / "out" / "report.txt"
     (work / "brief.txt").write_text("Beam length must be 2.5 m. Put the result in out/report.txt")
     rel = str(report).lstrip("/")
-    checklist = {"deliverables": [str(report)], "items": [
+    checklist = {"deliverables": [str(report), str(work / "outdir") + "/", str(work)], "items": [
         {"id": "C1", "text": "length is 2.5 m", "hard": True, "verifier": VERIFIER.format(rel=rel)},
         {"id": "C2", "text": "report is tidy", "hard": False, "verifier": None}]}
     client = ScriptedClient(
@@ -146,7 +146,7 @@ def test_serve_end_to_end_over_websocket(tmp_path, monkeypatch):
     seen = asyncio.run(run_session("Do the beam task. Read brief.txt.", str(work)))
 
     assert seen["error"] is None and seen["done"], seen
-    assert "Deliverables: " + str(report) in seen["done"] and "Report written." in seen["done"]
+    assert "Deliverables: " + str(report) in seen["done"] and str(work / "outdir") + "/" in seen["done"] and "Report written." in seen["done"]
     assert "stop reason: clean" in seen["done"] and "Open hard-constraint" not in seen["done"]
     assert report.read_text() == "length=2.5"                      # the fix landed in the task container
     assert json.loads(Path(REMOTE_PARAMS).read_text())["beam"]["length"] == 2.5
