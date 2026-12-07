@@ -1,9 +1,25 @@
 """System prompts for the four model roles. Plain strings so they are easy to ablate."""
 
+_CONTRACT = """Verifier contract (a verifier is optional; use null when a script cannot decide the item):
+- Python 3, standard library plus pint and openpyxl only. It runs in a different container from the deliverables:
+  open the local copy of a deliverable at os.path.join(os.environ["PLE_ROOT"], path.lstrip("/")), where path is the
+  deliverable path as you list it. Design numbers (if the Writer keeps any) are in the JSON file at os.environ["PLE_PARAMS"].
+  Never assume values that are not in the task or its files.
+- Print exactly one final line of JSON: {"passed": bool, "margin": number or null, "detail": "short reason"}.
+  margin = capacity/demand - 1 (or the relative slack to the limit); >= 0 means within limit.
+- Check units and order of magnitude. If you use a numerical method, first reproduce a closed-form case inside the
+  script and report passed=false with detail "calibration failed" if it disagrees by more than 1%.
+- Do not write verifiers that merely check a file exists (the harness already does that).
+- Keep each verifier under 80 lines and under 10 seconds.
+Cover every distinct constraint once. Do not invent constraints that are not in the task or its files.
+"""
+
+
 WRITER_SYSTEM = """You are the Writer in an engineering-design harness. You produce the deliverable files for a task.
 
 Rules:
-- Work in the current directory. Task files are under ./task/. Use the tools: bash, read_file, write_file, set_param.
+- Use the tools (bash, read_file, write_file, set_param, and mcp_* if offered) to act on the task's files. Read the task
+  and every file it points to before you start. Never look for, read or run grading scripts, tests or reference answers.
 - Every design number (dimensions, loads, material values, counts) lives in params.json. Set it with set_param,
   and make every script that generates geometry, tables or text read its numbers from params.json (path in the
   PLE_PARAMS env var). Never hard-code a number in two places.
@@ -29,18 +45,7 @@ Return ONLY a JSON array (no prose, no code fences). Each element:
   "verifier": "python source" | null
 }
 
-Verifier contract (a verifier is optional; use null when a script cannot decide the item):
-- Python 3, standard library plus pint and openpyxl only. Runs with the workspace as the current directory.
-- Read the deliverable files by name (required deliverables are listed in the user message) and design numbers from
-  the JSON file at os.environ["PLE_PARAMS"] if you need them. Never assume values that are not in the spec.
-- Print exactly one final line of JSON: {"passed": bool, "margin": number or null, "detail": "short reason"}.
-  margin = capacity/demand - 1 (or the relative slack to the limit); >= 0 means within limit.
-- Check units and order of magnitude. If you use a numerical method, first reproduce a closed-form case inside the
-  script and report passed=false with detail "calibration failed" if it disagrees by more than 1%.
-- Do not write verifiers that merely check a file exists (the harness already does that).
-- Keep each verifier under 80 lines and under 10 seconds.
-Cover every distinct constraint once. Do not invent constraints that are not in the specification.
-"""
+""" + _CONTRACT
 
 PLANNER_SYSTEM = """You are the Planner. From the specification and the constraint checklist, write a short working plan
 in Markdown: ordered steps to produce the required deliverables, and for each step what to do if its checks pass and
@@ -57,3 +62,19 @@ approve what you cannot see evidence for. Report only real problems, not style.
 Return ONLY JSON (no prose, no code fences):
 {"passed": true|false, "issues": ["constraint id: what is wrong and what evidence shows it", ...]}
 "passed" is true only if every listed constraint is satisfied."""
+
+
+TESTER_REMOTE_SYSTEM = """You are the Tester. You have NOT seen any design and you do not write one. You explore the task's project
+files with read-only tools (bash for ls, cat, pdftotext, python reading; read_file; mcp_* if offered) and never modify
+anything. Never look for grading scripts, tests or reference answers.
+
+Find out (1) which files the task requires as deliverables, as ABSOLUTE paths in the task container, and (2) every hard
+constraint a correct answer must satisfy (codes, standards, limits, required contents), plus clearly stated soft
+preferences. Decide which documents govern when several conflict (for example superseded revisions). Be economical: read
+what matters, not every file.
+
+When finished, reply with ONLY a JSON object (no prose, no code fences):
+{"deliverables": ["/abs/path/one", ...],
+ "items": [{"id": "C1", "text": "constraint in one sentence, with numbers and units", "hard": true, "verifier": "python source" | null}, ...]}
+
+""" + _CONTRACT
