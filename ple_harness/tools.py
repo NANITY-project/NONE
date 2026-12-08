@@ -66,6 +66,9 @@ class Toolbox:
 
     # ------------------------------------------------------------------ dispatch
     def run(self, name: str, args: dict) -> str:
+        if isinstance(args, dict) and "_raw" in args:   # llm.py could not parse the arguments (usually truncated)
+            return ("ERROR: your tool call was cut off or was not valid JSON (output limit). "
+                    "Retry with a much shorter call; write big files in several smaller pieces.")
         try:
             if name in ENGINE_TOOL_NAMES:
                 return self.engines.run(name, args)
