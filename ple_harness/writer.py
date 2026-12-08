@@ -132,7 +132,8 @@ class LLMWriter:
                 cut_off = resp.stop in CUT_STOPS
                 if (cut_off or not resp.text.strip()) and nudges < MAX_NUDGES:   # truncated or empty reply
                     nudges += 1
-                    self.ctx.append("user", "Your reply was cut off; continue where it stopped." if cut_off
+                    self.ctx.append("user", "Your last reply hit the output limit and was discarded. Make shorter "
+                                    "tool calls and split large files into several writes." if cut_off
                                     else "Continue the task, and finish with your summary.")
                     continue
                 claims_done = True
