@@ -157,11 +157,14 @@ def test_serve_end_to_end_over_websocket(tmp_path, monkeypatch):
 def test_serve_survives_tester_failure(tmp_path, monkeypatch):
     work = tmp_path / "c"
     work.mkdir()
-    client = ScriptedClient(tester=[R("no json"), R("still no json")], writer=[R("Nothing to check; done.")])
+    from ple_harness import entry
+    monkeypatch.setattr(entry, "TESTER_BACKOFF", (0, 0))     # retries are real; do not wait in a test
+    client = ScriptedClient(tester=[R("no json")] * 12, writer=[R("Nothing to check; done.")])
     monkeypatch.setenv("MODEL_NAME", "fake")
     monkeypatch.setattr(serve, "make_client", lambda cfg, remote: client)
     seen = asyncio.run(run_session("Some task", str(work)))
     assert seen["error"] is None and "Nothing to check; done." in seen["done"]
+    assert "NOT VERIFIED" in seen["done"] and "stop reason: clean" not in seen["done"]
 
 
 # ------------------------------------------------------------------ unit: remote pieces

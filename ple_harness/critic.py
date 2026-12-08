@@ -38,7 +38,7 @@ SPEC_CHARS = 20_000
 MAX_ISSUES_BACK = 10
 EXTS = r"xlsx|xlsm|csv|json|md|txt|pdf|dxf|docx|pptx|zip|py|png|svg|stl|yaml|yml|html"
 
-PLACEHOLDER = re.compile(r"\b(TODO|TBD|FIXME|XXX+|lorem ipsum|to be determined)\b", re.I)
+from .stubs import PLACEHOLDER  # noqa: E402  (broader: also catches "Prose..." and "insert X here")
 ERROR_VALUE = re.compile(r"#(?:REF!|DIV/0!|VALUE!|NAME\?|NUM!|NULL!)")
 NAN_TOKEN = re.compile(r"\bnan\b", re.I)
 FILENAME = re.compile(rf"[\w][\w\-.]*\.(?:{EXTS})\b", re.I)

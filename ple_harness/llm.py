@@ -17,6 +17,7 @@ from __future__ import annotations
 import copy
 import json
 import os
+import random
 import time
 import urllib.error
 import urllib.request
@@ -25,7 +26,9 @@ from typing import Any
 
 
 class LLMError(RuntimeError):
-    pass
+    def __init__(self, msg: str = "", transient: bool = False):
+        super().__init__(msg)
+        self.transient = transient      # True: the endpoint was unavailable (5xx/429/network), worth retrying later
 
 
 @dataclass
@@ -63,6 +66,8 @@ DEFAULT_BASE = {
     "gemini": "https://generativelanguage.googleapis.com",
 }
 RETRY_STATUS = {408, 429, 500, 502, 503, 504, 529}
+OVERLOAD_STATUS = {500, 502, 503, 504, 529}   # server-side trouble: back off far longer than for a 429
+MAX_RETRY_AFTER = 900.0
 
 
 def _coalesce(messages: list[dict]) -> list[dict]:
@@ -81,8 +86,9 @@ class LLMClient:
                  price_in_per_m: float = 0.0, price_out_per_m: float = 0.0,
                  effort_extra: dict | None = None, body_extra: dict | None = None,
                  max_output_tokens: int = 16_000, timeout: int = 600,
-                 retry_waits: tuple = (5, 15, 30, 60, 120), anthropic_cache: bool = True,
-                 on_usage=None):
+                 retry_waits: tuple = (5, 15, 30, 60, 120, 240),
+                 overload_waits: tuple = (20, 45, 90, 180, 300, 300, 300, 300), anthropic_cache: bool = True,
+                 on_usage=None, sleep=None):
         if provider not in DEFAULT_ENV:
             raise LLMError(f"unknown provider {provider!r}; use openai, anthropic or gemini")
         self.provider, self.model = provider, model
@@ -93,6 +99,8 @@ class LLMClient:
         self.body_extra = body_extra or {}
         self.max_output_tokens = max_output_tokens
         self.timeout, self.retry_waits = timeout, tuple(retry_waits)
+        self.overload_waits = tuple(overload_waits)
+        self._sleep = sleep or time.sleep
         self.on_usage = on_usage     # called as on_usage(model, tokens_in, tokens_out, tokens_cached)
         self.anthropic_cache = anthropic_cache
 
@@ -126,12 +134,15 @@ class LLMClient:
 
     # ------------------------------------------------------------------ transport
     def _post(self, url: str, headers: dict, body: dict, timeout: float) -> dict:
+        """POST with retries. 429 and network errors follow `retry_waits`; 5xx (503 above all) follow the much
+        longer `overload_waits`, with +-20% jitter so parallel runs do not hammer the proxy in lockstep.
+        A Retry-After header is honoured (never shortened). Other 4xx are raised at once."""
         data = json.dumps(body).encode()
-        last, attempts = "", len(self.retry_waits) + 1
-        for attempt in range(attempts):
+        last, attempt = "", 0
+        while True:
             req = urllib.request.Request(url, data=data, method="POST",
                                          headers={"Content-Type": "application/json", **headers})
-            delay = self.retry_waits[attempt] if attempt < len(self.retry_waits) else 0
+            waits, retry_after = self.retry_waits, None
             try:
                 with urllib.request.urlopen(req, timeout=timeout) as resp:
                     return json.loads(resp.read().decode())
@@ -140,15 +151,21 @@ class LLMClient:
                 last = f"HTTP {e.code}: {text}"
                 if e.code not in RETRY_STATUS:       # e.g. 400: retrying the same request cannot help
                     raise LLMError(last) from None
+                if e.code in OVERLOAD_STATUS:
+                    waits = self.overload_waits
                 try:
-                    delay = float(e.headers.get("Retry-After") or delay)
-                except ValueError:
+                    retry_after = min(float(e.headers.get("Retry-After")), MAX_RETRY_AFTER)
+                except (TypeError, ValueError):
                     pass
             except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as e:
                 last = repr(e)
-            if attempt < attempts - 1:
-                time.sleep(delay)
-        raise LLMError(f"request failed after {attempts} attempts: {last}")
+            if attempt >= len(waits):
+                raise LLMError(f"request failed after {attempt + 1} attempts: {last}", transient=True)
+            delay = waits[attempt] * random.uniform(0.8, 1.2)
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            attempt += 1
+            self._sleep(delay)
 
     # ------------------------------------------------------------------ OpenAI chat completions
     def _openai(self, system, messages, tools, extra):
