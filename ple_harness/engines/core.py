@@ -36,10 +36,36 @@ class I:
     unit: str
     desc: str
     default: Any = REQUIRED
+    lo: float | None = None      # plausible range; an input outside it is flagged, not refused (a range is a judgment)
+    hi: float | None = None
 
     @property
     def required(self) -> bool:
         return self.default is REQUIRED
+
+    def bounds(self) -> tuple[float | None, float | None]:
+        """Explicit lo/hi, else the range any value in this unit must lie in (a percentage, a fraction, an angle)."""
+        if self.lo is not None or self.hi is not None:
+            return self.lo, self.hi
+        return UNIT_BOUNDS.get(self.unit.strip().lower(), (None, None))
+
+    def range_warning(self, value: Any) -> str | None:
+        lo, hi = self.bounds()
+        if self.type not in ("num", "int") or isinstance(value, bool):
+            return None
+        if (lo is not None and value < lo) or (hi is not None and value > hi):
+            return (f"input {self.name} = {value:g} {self.unit} is outside the plausible range "
+                    f"[{'-inf' if lo is None else f'{lo:g}'}, {'inf' if hi is None else f'{hi:g}'}] {self.unit}: "
+                    "check the value and its unit against the source")
+        return None
+
+
+# Ranges that follow from the unit itself; per-input lo/hi on `I` covers the rest.
+UNIT_BOUNDS: dict[str, tuple[float | None, float | None]] = {
+    "%": (0.0, 100.0), "percent": (0.0, 100.0), "-": (None, None),
+    "deg": (-360.0, 360.0), "degree": (-360.0, 360.0), "degrees": (-360.0, 360.0),
+    "k": (0.0, None), "kelvin": (0.0, None),
+}
 
 
 @dataclass
@@ -203,6 +229,9 @@ def call(name: str, args: dict | None = None) -> dict:
         return {"error": f"{type(e).__name__}: {e}", "inputs": c.signature()}
     res["calculator"] = name
     res["inputs_used"] = {k: v for k, v in clean.items()}
+    flags = [w for i in c.inputs if (w := i.range_warning(clean.get(i.name))) is not None]
+    if flags:
+        res["warnings"] = list(res.get("warnings") or []) + flags
     return res
 
 
@@ -259,6 +288,14 @@ def _render(v: Any) -> str:
     return str(v)
 
 
+MAX_SEARCH_EXAMPLES = 3
+
+
+def _examples(name: str, limit: int) -> str:
+    from .examples import render_for      # lazy: examples.py is pure data and imports nothing from here
+    return render_for(name, limit)
+
+
 # ----------------------------------------------------------------------------------------- search
 def _tokens(text: str) -> list[str]:
     out = []
@@ -286,6 +323,9 @@ def describe(name: str) -> str:
         if c.caveats:
             lines.append(f"caveats: {c.caveats}")
         lines.append("call with engine_call(name, args_json) using exactly these input names.")
+        shown = _examples(name, 2)
+        if shown:
+            lines.append(shown)
         return "\n".join(lines)
     if name in CARDS:
         k = CARDS[name]
@@ -332,4 +372,8 @@ def search(query: str, limit: int = 8) -> str:
         return f"nothing matches {q!r}. Disciplines: {', '.join(disciplines())}. Try fewer or different words."
     shown = scored[:limit]
     head = f"{len(scored)} matches, showing {len(shown)} (engine_search with an exact name gives full details):"
-    return head + "\n" + "\n".join(s for _, _, s in shown)
+    out = head + "\n" + "\n".join(s for _, _, s in shown)
+    worked = [x for x in (_examples(n, 1) for _, n, _ in shown if n in REGISTRY) if x][:MAX_SEARCH_EXAMPLES]
+    if worked:      # the inputs and units that work, so the call is right the first time
+        out += "\n\nworked examples for the best matches:\n" + "\n".join(worked)
+    return out

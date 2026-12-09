@@ -4,15 +4,30 @@ An entry for the PLE competition (github.com/google-research/ple): a WebSocket h
 through each task. Nothing in it names a task, discipline or file. Everything comes from the task text and the
 project files at run time.
 
-Per task: **Tester** explores the project files read-only and writes a checklist, verifier scripts and the
-deliverable paths -> **Planner** -> controller loop: **Writer** step (tools act in the task container) -> deliverables
-are copied back -> full check suite (manifest, linters, verifiers) -> independent **Auditor** on constraints no script
-could decide. See PLE_HARNESS_PLAN.md.
+Per task (the "new design", one model, no writer/auditor/tester roles, checking in deterministic code):
+
+1. **Plan** (read-only): brief, steps, deliverable paths.
+2. **Engine division** runs first: the model with the engines (calculators, worked examples returned in search results)
+   produces an input table, results, a checklist and verifier scripts.
+3. **RAW division**, blind to the engine: the model alone plus two failure databases (`failures.py`, general and CAD),
+   retrieving only entries that match the step. Writes the deliverables and its own input table.
+4. **Compare** (`compare.py`, code): inputs first, then results, unit conversion, stated tolerance. Both sides are
+   graded (`grade.py`: critic checks plus verifier results; no answer key, no winner).
+5. **Repair**: RAW sees the engine answer and the grading, repairs once and decides per difference which side is wrong.
+   If the repair makes blocking findings worse, the earlier files are restored.
+
+Input errors: each input row carries a verbatim quote that code checks against the cited file; on an input difference RAW is shown the text around both citations; calculators flag inputs outside a plausible range and list each parameter's expected unit; every input mismatch is appended to `state/input_mismatches.jsonl`.
+
+Every division and step starts with a fresh context carrying only the task, brief, current step and saved values.
+Numbers with no calculator or verifier behind them are listed as unverified in the final message.
+`PLE_MODE=alone|plan|full` runs the design's three-way ablation on one fixed model (model alone, with planning, full).
+`DEBUG_FALLBACK_MODELS` and `DEBUG_TRACE` belong in `local.env` only, never in a submission.
 
 | File | Role |
 |---|---|
 | `submission.yaml`, `serve.py`, `taskbridge.py` | the entry (taskbridge.py is the kit's, Apache-2.0) |
 | `ple_harness/entry.py` | per-task pipeline |
+| `ple_harness/{plan,division,tables,compare,grade,critic,failures}.py` | the new-design stages; `engines/examples.py` is the worked-examples DB |
 | `ple_harness/remote.py` | tools in the task container, MCP search/describe/call, deliverables mirror |
 | `ple_harness/{writer,tester,auditor,llm}.py` | model roles and the OpenAI-compatible client |
 | `ple_harness/{controller,checks,painmeter,...}.py` | verification layer |

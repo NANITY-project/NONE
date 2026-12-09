@@ -28,29 +28,32 @@ def R(text="", calls=(), tin=100):
                        tokens_in=tin, tokens_out=10)
 
 
+ROLES = (("You are the Planner", "plan"), ("You are the engine division, last step", "checklist"),
+         ("You are the engine division", "engine"), ("You are the RAW division, repairing", "repair"),
+         ("You are the RAW division", "raw"))
+
+
 class ScriptedClient:
-    """Dispatches on the system prompt; Tester/Auditor answers are fixed, Writer turns come from a script."""
-    def __init__(self, tester, writer, audit=None):
-        self.tester, self.writer, self.audit = list(tester), list(writer), audit
+    """Answers by role (the system prompt decides): plan, engine, checklist, raw, repair. Records every call."""
+    def __init__(self, **scripts):
+        self.scripts = {k: list(v) for k, v in scripts.items()}
         self.on_usage = None
-        self.systems: list[str] = []
+        self.calls: list[dict] = []
 
     def cost(self, r):
         return 0.0
 
     def chat(self, system, messages, tools=None, effort="medium", **kw):
-        self.systems.append(system[:24])
-        if system.startswith("You are the Tester"):
-            r = self.tester.pop(0)
-        elif system.startswith("You are the Planner"):
-            r = R("1. write the report")
-        elif system.startswith("You are the Auditor"):
-            r = R(json.dumps(self.audit or {"passed": True, "issues": []}))
-        else:
-            r = self.writer.pop(0)
+        role = next(r for prefix, r in ROLES if system.startswith(prefix))
+        self.calls.append({"role": role, "first": messages[0]["content"], "n": len(messages),
+                           "tools": {t["name"] for t in tools or []}})
+        r = self.scripts[role].pop(0) if self.scripts.get(role) else R("{}")
         if self.on_usage:
             self.on_usage("fake", r.tokens_in, r.tokens_out, 0)
         return r
+
+    def roles(self):
+        return [c["role"] for c in self.calls]
 
 
 # ------------------------------------------------------------------ fake task container behind a websocket
@@ -121,50 +124,114 @@ async def run_session(instruction, workdir):
 
 
 VERIFIER = ("import json, os\n"
-            "p = json.load(open(os.environ['PLE_PARAMS']))\n"
-            "t = open(os.path.join(os.environ['PLE_ROOT'], '{rel}')).read()\n"
-            "print(json.dumps({{'passed': str(p['beam']['length']) in t, 'margin': None, 'detail': t}}))")
+            "d = json.load(open(os.environ['PLE_RESULTS']))\n"
+            "v = d['beam length']['value']\n"
+            "print(json.dumps({'passed': abs(v - 2.5) < 0.01, 'margin': None, 'detail': 'beam length is %s' % v}))")
 
 
-def test_serve_end_to_end_over_websocket(tmp_path, monkeypatch):
+def tables(inputs=(), results=(), note="n", **extra):
+    return json.dumps({"inputs": list(inputs), "results": list(results), "note": note, **extra})
+
+
+def length_row(v, **kw):
+    return {"quantity": "beam length", "value": v, "unit": "m", **kw}
+
+
+def test_full_pipeline_over_websocket_engine_first_raw_blind_then_one_repair(tmp_path, monkeypatch):
     work = tmp_path / "container_app"
     work.mkdir()
     report = work / "out" / "report.txt"
-    (work / "brief.txt").write_text("Beam length must be 2.5 m. Put the result in out/report.txt")
-    rel = str(report).lstrip("/")
-    checklist = {"deliverables": [str(report), str(work / "outdir") + "/", str(work)], "items": [
-        {"id": "C1", "text": "length is 2.5 m", "hard": True, "verifier": VERIFIER.format(rel=rel)},
-        {"id": "C2", "text": "report is tidy", "hard": False, "verifier": None}]}
+    brief = work / "brief.txt"
+    brief.write_text("Beam length must be 2.5 m. Put the result in out/report.txt")
+    src = {"source_file": str(brief), "location": "line 1"}
+    plan = {"requirements": ["report states the beam length"], "input_files": [{"path": str(brief), "holds": "the brief"}],
+            "deliverables": [str(report), str(work / "outdir") + "/"], "steps": ["Read the length and write the report."]}
     client = ScriptedClient(
-        tester=[R(calls=[("bash", {"command": "cat brief.txt"})]), R(json.dumps(checklist))],
-        writer=[R(calls=[("write_file", {"path": str(report), "content": "length=1.0"}),
-                         ("set_param", {"name": "beam.length", "value_json": "2.5"})]), R("draft done"),
-                R(calls=[("write_file", {"path": str(report), "content": "length=2.5"})]), R("Report written.")])
+        plan=[R(calls=[("bash", {"command": "cat brief.txt"})]), R(json.dumps(plan))],
+        engine=[R(calls=[("bash", {"command": "cat brief.txt"})]),
+                R(tables([length_row(2.5, **src)], [length_row(2.5, basis="hand: read from the brief")]))],
+        checklist=[R(json.dumps({"items": [{"id": "C1", "text": "length is 2.5 m", "hard": True, "verifier": VERIFIER,
+                                            "quantities": ["beam length"]}]}))],
+        raw=[R(calls=[("write_file", {"path": str(report), "content": "length=1.0"})]),
+             R(tables([length_row(2.5, **src)], [length_row(1.0, basis="hand")], note="Report drafted."))],
+        repair=[R(calls=[("write_file", {"path": str(report), "content": "length=2.5"})]),
+                R(tables([length_row(2.5, **src)], [length_row(2.5, basis="hand")],
+                         decisions=[{"quantity": "beam length", "wrong_side": "raw", "reason": "brief line 1 says 2.5 m"}]))])
     monkeypatch.setenv("MODEL_NAME", "fake")
+    monkeypatch.setenv("PLE_MODE", "full")
     monkeypatch.setattr(serve, "make_client", lambda cfg, remote: (setattr(client, "on_usage", remote.usage), client)[1])
 
     seen = asyncio.run(run_session("Do the beam task. Read brief.txt.", str(work)))
 
-    assert seen["error"] is None and seen["done"], seen
-    assert "Deliverables: " + str(report) in seen["done"] and str(work / "outdir") + "/" in seen["done"] and "Report written." in seen["done"]
-    assert "stop reason: clean" in seen["done"] and "Open hard-constraint" not in seen["done"]
-    assert report.read_text() == "length=2.5"                      # the fix landed in the task container
-    assert json.loads(Path(REMOTE_PARAMS).read_text())["beam"]["length"] == 2.5
-    assert seen["usage"] >= 5                                      # usage reported to the evaluator per model call
-    assert sum(s.startswith("You are the Auditor") for s in client.systems) == 1   # C2 was unverified
+    done = seen["done"]
+    assert seen["error"] is None and done, seen
+    assert report.read_text() == "length=2.5"                                   # the repair landed in the task container
+    assert "Deliverables: " + str(report) in done and str(work / "outdir") + "/" in done
+    assert "Cross-check found" in done and "RAW repaired once" in done and "RAW wrong 1" in done
+    assert "Open findings" not in done and "Unverified" not in done            # verifier C1 covers the one delivered number
+    # order: plan, then the whole engine division, then RAW, then one repair
+    roles = client.roles()
+    assert roles == ["plan"] * 2 + ["engine"] * 2 + ["checklist", "raw", "raw", "repair", "repair"]
+    by = {r: [c for c in client.calls if c["role"] == r] for r in set(roles)}
+    for role in ("engine", "raw", "repair"):
+        assert by[role][0]["n"] == 1                                            # every step starts with a fresh history
+    raw_first = by["raw"][0]["first"]
+    assert "Beam length must be 2.5" not in raw_first and "beam length = 2.5" not in raw_first   # RAW is blind to the engine
+    assert "KNOWN FAILURE MODES" not in raw_first or "[G-" in raw_first
+    assert "THE ENGINE DIVISION'S TABLES" in by["repair"][0]["first"] and "GRADING OF BOTH" in by["repair"][0]["first"]
+    assert "check C1" in by["repair"][0]["first"] and "FAIL" in by["repair"][0]["first"]      # RAW's wrong answer was graded
+    assert not any(n.startswith("engine_") for n in by["raw"][0]["tools"] | by["repair"][0]["tools"])   # RAW has no engines
+    assert "set_param" not in by["raw"][0]["tools"] and "write_file" in by["raw"][0]["tools"]
+    assert "write_file" not in by["engine"][0]["tools"] and "write_file" not in by["plan"][0]["tools"]
+    assert seen["usage"] >= 9                                                   # usage reported to the evaluator per model call
 
 
-def test_serve_survives_tester_failure(tmp_path, monkeypatch):
+def test_agreeing_answers_are_accepted_without_a_repair(tmp_path, monkeypatch):
+    work = tmp_path / "c"
+    work.mkdir()
+    report = work / "report.txt"
+    plan = {"deliverables": [str(report)], "steps": ["write the report"]}
+    client = ScriptedClient(
+        plan=[R(json.dumps(plan))],
+        engine=[R(tables([], [length_row(2.5, basis="hand")]))],
+        checklist=[R(json.dumps({"items": []}))],
+        raw=[R(calls=[("write_file", {"path": str(report), "content": "length=2.5 m, as the brief states"})]),
+             R(tables([], [length_row(2.5, basis="hand")], note="Report written."))])
+    monkeypatch.setenv("MODEL_NAME", "fake")
+    monkeypatch.setenv("PLE_MODE", "full")
+    monkeypatch.setattr(serve, "make_client", lambda cfg, remote: client)
+    seen = asyncio.run(run_session("Some task", str(work)))
+    assert seen["error"] is None and "Report written." in seen["done"]
+    assert "agree on 1 paired rows" in seen["done"] and "not that the answer is correct" in seen["done"]
+    assert "repair" not in client.roles()
+    assert "Unverified" in seen["done"] and "beam length" in seen["done"]      # a hand-computed number has no calculator behind it
+
+
+def test_serve_survives_planner_failure_and_says_so(tmp_path, monkeypatch):
     work = tmp_path / "c"
     work.mkdir()
     from ple_harness import entry
-    monkeypatch.setattr(entry, "TESTER_BACKOFF", (0, 0))     # retries are real; do not wait in a test
-    client = ScriptedClient(tester=[R("no json")] * 12, writer=[R("Nothing to check; done.")])
+    monkeypatch.setattr(entry, "PLAN_BACKOFF", (0, 0))     # retries are real; do not wait in a test
+    client = ScriptedClient(plan=[R("no json")] * 12, raw=[R("Nothing to do; done."), R(tables(note="Nothing to check; done."))])
     monkeypatch.setenv("MODEL_NAME", "fake")
+    monkeypatch.setenv("PLE_MODE", "plan")
     monkeypatch.setattr(serve, "make_client", lambda cfg, remote: client)
     seen = asyncio.run(run_session("Some task", str(work)))
     assert seen["error"] is None and "Nothing to check; done." in seen["done"]
-    assert "NOT VERIFIED" in seen["done"] and "stop reason: clean" not in seen["done"]
+    assert "planner failed" in seen["done"] and "No engine cross-check was run" in seen["done"]
+    assert client.roles().count("plan") >= 2 and "engine" not in client.roles()
+
+
+def test_mode_alone_skips_plan_and_engine(tmp_path, monkeypatch):
+    work = tmp_path / "c"
+    work.mkdir()
+    client = ScriptedClient(raw=[R(tables(note="Done alone."))])
+    monkeypatch.setenv("MODEL_NAME", "fake")
+    monkeypatch.setenv("PLE_MODE", "alone")
+    monkeypatch.setattr(serve, "make_client", lambda cfg, remote: client)
+    seen = asyncio.run(run_session("Some task", str(work)))
+    assert "Done alone." in seen["done"] and client.roles() == ["raw"]
+    assert "BRIEF" not in client.calls[0]["first"]
 
 
 # ------------------------------------------------------------------ unit: remote pieces
@@ -281,6 +348,8 @@ def test_remote_toolbox_tools_and_param_sync(remote_env, tmp_path):
     from ple_harness.engines.tools import ENGINE_TOOL_NAMES, enabled
     assert {s["name"] for s in ro.specs()} == {"bash", "read_file"} | (ENGINE_TOOL_NAMES if enabled() else set())   # engines are read-only helpers
     assert "unknown tool" in ro.run("write_file", {"path": "z", "content": "x"})
+    raw = RemoteToolbox(remote, None, engines=False)           # the RAW division: files yes, calculators and params no
+    assert {s["name"] for s in raw.specs()} == {"bash", "read_file", "write_file"}
 
 
 def test_mcp_tools_search_describe_call(remote_env):

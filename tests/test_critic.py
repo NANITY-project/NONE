@@ -1,4 +1,3 @@
-import json
 import sys
 import zipfile
 from pathlib import Path
@@ -7,9 +6,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import openpyxl
 
-from ple_harness.config import Config
-from ple_harness.critic import Critic, inspect_path, named_deliverables, naming_issues
-from ple_harness.llm import LLMError, LLMResponse
+from ple_harness.critic import (Critic, cited_value_issues, file_text, inspect_path, named_deliverables, naming_issues,
+                                numbers_in, value_in_text)
+from ple_harness.tables import Row
 
 SPEC = ("Write the deliverable to output/submission.zip. The deliverable must contain exactly three files: "
         "schedule.xlsx, plan.dxf and basis.md. Use the governing revision.")
@@ -17,20 +16,6 @@ SPEC = ("Write the deliverable to output/submission.zip. The deliverable must co
 DXF_EMPTY = "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n0\nENDSEC\n0\nEOF\n"
 DXF_OK = ("0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nWALL\n10\n0.0\n20\n0.0\n11\n60.0\n21\n0.0\n"
           "0\nTEXT\n8\nNOTE\n10\n5\n20\n5\n1\nShear wall S1\n0\nENDSEC\n0\nEOF\n")
-
-
-class FakeClient:
-    def __init__(self, replies=None, fail=False):
-        self.replies, self.fail, self.calls = list(replies or []), fail, 0
-
-    def chat(self, system, messages, tools=None, effort="medium", timeout=None):
-        self.calls += 1
-        if self.fail:
-            raise LLMError("down")
-        return LLMResponse(text=self.replies.pop(0) if self.replies else '{"verdict":"pass","issues":[]}')
-
-    def cost(self, r):
-        return 0.0
 
 
 def make_zip(tmp: Path, xlsx_formulas=True, dxf=DXF_EMPTY, md="Results TBD\n") -> Path:
@@ -49,9 +34,9 @@ def make_zip(tmp: Path, xlsx_formulas=True, dxf=DXF_EMPTY, md="Results TBD\n") -
     return out / "submission.zip"
 
 
-def critic(tmp, client, msg="Done. See files.", rounds=3, **kw):
-    cfg = Config(model="x", max_reviews=rounds)
-    return Critic(client, tmp, SPEC, ["output/submission.zip"], cfg, final_message=lambda: msg, **kw)
+def critic(tmp, msg=None):
+    """msg=None: no final message to judge (the harness writes its own)."""
+    return Critic(tmp, SPEC, ["output/submission.zip"], final_message=None if msg is None else (lambda: msg))
 
 
 def test_finds_generic_defects_in_a_zip(tmp_path):
@@ -66,46 +51,23 @@ def test_finds_generic_defects_in_a_zip(tmp_path):
 
 def test_clean_deliverable_has_no_blocking_findings(tmp_path):
     make_zip(tmp_path, xlsx_formulas=False, dxf=DXF_OK, md="# Basis\nWind pressure computed from the governing revision.\n")
-    c = critic(tmp_path, FakeClient())
-    out = c.audit([])
-    assert out.passed and not out.issues
+    assert Critic.blocking(critic(tmp_path).review()) == []
 
 
-def test_issues_reach_the_writer_without_a_model(tmp_path):
+def test_findings_are_returned_by_code_alone(tmp_path):
     make_zip(tmp_path)
-    out = critic(tmp_path, FakeClient(fail=True)).audit([])    # model down: deterministic findings still returned
-    assert not out.passed
-    assert any("never recalculated" in i for i in out.issues)
+    blocking = Critic.blocking(critic(tmp_path).review())
+    assert any("never recalculated" in i.line() for i in blocking)
+    assert critic(tmp_path).review() == critic(tmp_path).review()       # deterministic: same files, same findings
 
 
-def test_model_issues_are_filtered_by_severity(tmp_path):
-    make_zip(tmp_path, xlsx_formulas=False, dxf=DXF_OK, md="# Basis\nSome real content here for the basis.\n")
-    reply = json.dumps({"verdict": "revise", "issues": [
-        {"severity": "major", "category": "traceability", "where": "basis.md", "problem": "Kzt defaults to 1.0 with no source",
-         "evidence": "line 3", "fix": "cite the topographic study"},
-        {"severity": "minor", "category": "format", "where": "basis.md", "problem": "heading style", "evidence": "", "fix": ""}]})
-    out = critic(tmp_path, FakeClient([reply])).audit([])
-    assert len(out.issues) == 1 and "Kzt" in out.issues[0]
-
-
-def test_unchanged_files_are_not_reviewed_twice(tmp_path):
+def test_blocking_keeps_only_major_and_worse_without_repeats(tmp_path):
     make_zip(tmp_path)
-    client = FakeClient()
-    c = critic(tmp_path, client)
-    first = c.audit([])
-    calls = client.calls
-    second = c.audit([])                  # writer changed nothing: do not loop on the same findings
-    assert not first.passed and second.passed and client.calls == calls
-
-
-def test_review_rounds_are_capped(tmp_path):
-    zp = make_zip(tmp_path)
-    c = critic(tmp_path, FakeClient(), rounds=1)
-    assert not c.audit([]).passed
-    (tmp_path / "basis.md").write_text("changed\n")
-    with zipfile.ZipFile(zp, "a") as z:
-        z.writestr("extra.txt", "x")
-    assert c.audit([]).passed             # budget spent: stops blocking
+    issues = critic(tmp_path).review()
+    issues += issues                                                      # a repeated finding is shown once
+    out = Critic.blocking(issues)
+    assert out and all(i.severity in ("blocker", "major") for i in out)
+    assert len(out) == len({(i.where, i.problem[:60].lower()) for i in out})
 
 
 def test_missing_or_empty_deliverable_is_a_blocker(tmp_path):
@@ -115,10 +77,10 @@ def test_missing_or_empty_deliverable_is_a_blocker(tmp_path):
     assert inspect_path(tmp_path / "e.md", "e.md").issues[0].severity == "blocker"
 
 
-def test_empty_final_message_is_flagged(tmp_path):
+def test_empty_final_message_is_flagged_only_when_one_is_judged(tmp_path):
     make_zip(tmp_path, xlsx_formulas=False, dxf=DXF_OK, md="# Basis\nSome real content here for the basis.\n")
-    out = critic(tmp_path, FakeClient(), msg="").audit([])
-    assert any("final message" in i for i in out.issues)
+    assert any("final message" in i.line() for i in critic(tmp_path, msg="").review())
+    assert not any("final message" in i.line() for i in critic(tmp_path).review())
 
 
 def test_exactly_hint_compares_named_files():
@@ -132,6 +94,46 @@ def test_exactly_hint_compares_named_files():
 
 def test_reviewer_bug_does_not_crash_the_run(tmp_path, monkeypatch):
     make_zip(tmp_path)
-    c = critic(tmp_path, FakeClient())
+    c = critic(tmp_path)
     monkeypatch.setattr(c, "inspect", lambda: (_ for _ in ()).throw(RuntimeError("boom")))
-    assert c.audit([]).passed
+    out = c.review()
+    assert len(out) == 1 and out[0].severity == "minor" and Critic.blocking(out) == []
+
+
+# ------------------------------------------------------------------ cited values must appear in the cited file
+def test_value_in_text_matches_numbers_by_magnitude_and_text_loosely():
+    text = "Design wind speed 115 mph. Load (12.5) kN. Area 1,250.5 m2. Mat'l: Grade  A36 steel."
+    nums = numbers_in(text)
+    assert value_in_text(115.0, text, nums) and value_in_text(-12.5, text, nums) and value_in_text(1250.5, text, nums)
+    assert not value_in_text(116.0, text, nums) and not value_in_text(12.6, text, nums)
+    assert value_in_text("grade a36 steel", text) and not value_in_text("grade a572", text)
+
+
+def test_file_text_reads_spreadsheet_cells_and_plain_text(tmp_path):
+    wb = openpyxl.Workbook()
+    wb.active["B7"] = 42.5
+    wb.save(tmp_path / "t.xlsx")
+    (tmp_path / "n.md").write_text("span = 6 m")
+    assert "42.5" in file_text(tmp_path / "t.xlsx") and "span = 6 m" in file_text(tmp_path / "n.md")
+    (tmp_path / "x.bin").write_bytes(b"\x00\x01")
+    assert file_text(tmp_path / "x.bin") is None
+
+
+def test_cited_values_are_checked_against_the_cited_file(tmp_path):
+    files = {"/task/basis.md": b"Design wind speed is 115 mph; span 6 m.", "/task/data.bin": b"\x00\x01"}
+    rows = [Row("design wind speed", 115.0, "mph", "/task/basis.md", "line 1"),
+            Row("span", 7.0, "m", "/task/basis.md", "line 1"),                 # not in the file
+            Row("secret", 1.0, "m", "/task/data.bin", ""),                     # file cannot be read as text
+            Row("uncited", 3.0, "m", "", "")]                                  # no source: not checked here
+
+    def read(path):
+        if path not in files:
+            raise FileNotFoundError(path)
+        return files[path]
+
+    issues = cited_value_issues(rows + [Row("gone", 1.0, "m", "/task/missing.md", "")], read)
+    by = {(i.severity, i.where): i for i in issues}
+    assert ("major", "/task/basis.md") in by and "span = 7" in by[("major", "/task/basis.md")].problem
+    assert not any("design wind speed" in i.problem for i in issues)
+    assert ("minor", "/task/data.bin") in by and ("minor", "/task/missing.md") in by
+    assert not any("uncited" in i.problem for i in issues)

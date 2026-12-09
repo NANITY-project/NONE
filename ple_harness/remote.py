@@ -186,13 +186,16 @@ READONLY = {"bash", "read_file", "mcp_search", "mcp_describe", "mcp_call"} | ENG
 class RemoteToolbox:
     """Same interface as tools.Toolbox (specs / run), but everything acts in the task container."""
 
-    def __init__(self, remote: Remote, params: ParamStore | None = None, read_only: bool = False):
-        self.remote, self.params, self.read_only = remote, params, read_only
+    def __init__(self, remote: Remote, params: ParamStore | None = None, read_only: bool = False,
+                 engines: bool = True):
+        """engines=False gives a toolbox with no calculators at all (the RAW division works without them)."""
+        self.remote, self.params, self.read_only, self.use_engines = remote, params, read_only, engines
         self.engines = EngineTools(fetch=self._fetch_local)
         self._n_fetched = 0
 
     def specs(self) -> list[dict]:
-        specs = BASE_SPECS + (MCP_SPECS if self.remote.has_mcp else []) + self.engines.specs()
+        base = [s for s in BASE_SPECS if self.params is not None or s["name"] != "set_param"]
+        specs = base + (MCP_SPECS if self.remote.has_mcp else []) + (self.engines.specs() if self.use_engines else [])
         return [s for s in specs if s["name"] in READONLY] if self.read_only else specs
 
     def _fetch_local(self, path: str) -> Path:

@@ -1,21 +1,18 @@
-"""General-purpose Critic: tells the Writer what is wrong with its deliverables, on any task.
+"""Deterministic Critic: checks deliverables and cited values with code, never with a model.
 
-It never reads graders, tests or reference answers. Its only inputs are the task text, the deliverable files
-(opened the way a reviewer would open them) and the Writer's final message. It has two layers:
+It never reads graders, tests or reference answers. Its inputs are the task text, the deliverable files (opened
+the way a reviewer would open them) and, for traceability, the files a division says its numbers came from.
 
-  1. Deterministic inspection (no model): every deliverable is opened, zips are expanded, and generic defects are
-     reported with evidence: missing/empty/unreadable files, placeholder text, error values, spreadsheet formulas
-     that were never calculated, empty PDFs, empty drawings, files the task names but the zip lacks.
-  2. A rubric review by the model in a fresh context (completeness, format, traceability, consistency,
-     plausibility, assumptions, final message). Only blocker/major issues go back to the Writer.
+  * every deliverable is opened, zips are expanded, and generic defects are reported with evidence: missing,
+    empty or unreadable files, placeholder and stub text, error values, spreadsheet formulas that were never
+    calculated, empty PDFs, empty drawings, files the task names but the zip lacks
+  * each value cited in an input table must appear in the cited file (`cited_value_issues`)
 
-It plugs in as an Auditor (controller.Auditor protocol) with `always_review = True`, so the controller consults it
-even when every constraint already has a passing verifier. It is bounded: cfg.max_reviews rounds, it skips a
-review when the deliverables are byte-identical to the last reviewed state, and a failing model call never blocks.
+It reports findings. It does not choose between two answers; that is left to whoever reads the grading.
+The earlier model rubric review is gone: a rubric judged by the same model adds tokens, not independence.
 """
 from __future__ import annotations
 
-import hashlib
 import itertools
 import json
 import re
@@ -27,15 +24,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .config import Config
-from .controller import AuditOutcome
-from .llm import LLMClient, LLMError
-from .tester import parse_json_block
+from .stubs import scan_path
+from .tables import Row
 
 PER_FILE_CHARS = 9_000
-TOTAL_CHARS = 55_000
-SPEC_CHARS = 20_000
-MAX_ISSUES_BACK = 10
 EXTS = r"xlsx|xlsm|csv|json|md|txt|pdf|dxf|docx|pptx|zip|py|png|svg|stl|yaml|yml|html"
 
 from .stubs import PLACEHOLDER  # noqa: E402  (broader: also catches "Prose..." and "insert X here")
@@ -418,74 +410,156 @@ def naming_issues(spec: str, produced: set[str]) -> list[Issue]:
     return issues
 
 
-# ------------------------------------------------------------------ the model review
-CRITIC_SYSTEM = """You are the Critic, an independent reviewer of engineering and analysis deliverables. You did not produce them.
-You see the task, the deliverable files as a reviewer would open them, the results of an automatic inspection, and the
-author's final message. Never look for grading scripts, tests or reference answers; judge from the task and the files only.
-
-Review against this rubric, in this order:
-1 completeness: every file, section, table, quantity and question in the task is present; nothing requested is skipped.
-2 format: exact file names, types and structure the task asks for; files open; units and labels as requested.
-3 traceability: every key input comes from the governing source; where documents conflict or supersede each other the
-  governing one was used; defaults with no stated source are flagged.
-4 consistency: the same quantity has the same value in every file and in the final message; totals add up; units agree.
-5 plausibility: magnitudes, signs and limits are sane; pass/fail statements show the numbers behind them.
-6 assumptions: assumptions and open uncertainties are written down, not silently chosen.
-7 final message: it says what was delivered, the key results, the assumptions and the caveats, and every claim in it is
-  true of the files.
-
-Rules: report only problems you can point to in the files. Quote the evidence (file, location, value). Do not approve what
-you cannot see. Do not judge content of files marked as unreadable; judge only whether they exist. No style comments.
-severity: blocker = missing or unusable deliverable or a direct contradiction of the task; major = a likely wrong result or
-an unsupported key number; minor = small. Give at most 8 issues, most important first. Each needs a concrete fix.
-
-Return ONLY JSON, no prose, no code fences:
-{"verdict": "pass" | "revise",
- "issues": [{"severity": "blocker|major|minor", "category": "completeness|format|traceability|consistency|plausibility|assumptions|final_message",
-             "where": "file and location", "problem": "...", "evidence": "...", "fix": "..."}]}"""
+# ------------------------------------------------------------------ the text of a file, for cited-value checks
+NUMBER = re.compile(r"[-+−]?(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?(?:[eE][-+]?\d+)?|[-+−]?\.\d+")
+MAX_CELLS = 200_000
+CITE_RTOL = 1e-6          # a cited value is copied, so it must match to the digits the file shows
 
 
-def _parse_issues(text: str) -> list[Issue]:
-    d = parse_json_block(text)
+def file_text(path: Path) -> str | None:
+    """All the text a reader could see in a file (every spreadsheet cell, every PDF page); None if unreadable here."""
+    ext = path.suffix.lower().lstrip(".")
+    try:
+        if ext in ("xlsx", "xlsm"):
+            import openpyxl
+            wb, wv = openpyxl.load_workbook(path), openpyxl.load_workbook(path, data_only=True)
+            out, n = [], 0
+            for ws in wb.worksheets:
+                for row in ws.iter_rows():
+                    for c in row:
+                        if c.value is None:
+                            continue
+                        n += 1
+                        cached = wv[ws.title][c.coordinate].value
+                        out.append(str(cached if cached is not None else c.value))
+                if n > MAX_CELLS:
+                    break
+            return "\n".join(out)
+        if ext == "pdf":
+            return _pdf_text(path)[0]
+        if ext in ("docx", "pptx"):
+            return _office_text(path, ext)
+        if ext in ("md", "txt", "csv", "tsv", "json", "py", "yaml", "yml", "html", "svg", "dxf", "xml", "rst"):
+            return path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return None
+    return None
+
+
+def numbers_in(text: str) -> list[float]:
     out = []
-    for it in (d.get("issues") if isinstance(d, dict) else None) or []:
-        if not isinstance(it, dict) or not str(it.get("problem", "")).strip():
+    for m in NUMBER.finditer(text):
+        try:
+            out.append(abs(float(m.group(0).replace(",", "").replace("−", "-"))))
+        except ValueError:
             continue
-        sev = str(it.get("severity", "major")).lower()
-        out.append(Issue(sev if sev in ("blocker", "major", "minor") else "major",
-                         str(it.get("category", "completeness")), str(it.get("where", "?")),
-                         str(it["problem"]).strip(), str(it.get("evidence", "")).strip(), str(it.get("fix", "")).strip(), "model"))
     return out
 
 
+def value_in_text(value, text: str, numbers: list[float] | None = None) -> bool:
+    """Does the cited value appear in the text? Numbers match by magnitude, so '(12.5)' and '-12.5' both show 12.5."""
+    if isinstance(value, bool):
+        return str(value).lower() in text.lower()
+    if isinstance(value, (int, float)):
+        v = abs(float(value))
+        return any(abs(v - n) <= max(1e-12, CITE_RTOL * max(v, n)) for n in (numbers if numbers is not None else numbers_in(text)))
+    needle = re.sub(r"\s+", " ", str(value)).strip().lower()
+    return bool(needle) and needle in re.sub(r"\s+", " ", text).lower()
+
+
+def _squash(s: str) -> str:
+    return re.sub(r"\s+", " ", str(s).replace("\u2212", "-")).strip().lower()
+
+
+def quote_in_text(quote: str, text: str) -> bool:
+    """The quote appears in the file, ignoring case and runs of whitespace. This catches misread or invented numbers,
+    not a wrong but real table row."""
+    q = _squash(quote).strip("\"'.… ")
+    return not q or q in _squash(text)
+
+
+def excerpt_around(row: Row, read: Callable[[str], bytes], width: int = 220) -> str:
+    """The text around a row's citation: the quote if it is in the file, else the value. Empty when the file cannot be read."""
+    if not row.source_file:
+        return "(no source cited)"
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / ("cited" + (Path(row.source_file).suffix or ".bin"))
+            dest.write_bytes(read(row.source_file))
+            text = file_text(dest)
+    except Exception:
+        return "(cited file could not be read)"
+    if not text:
+        return "(cited file is not readable as text here)"
+    flat = re.sub(r"\s+", " ", text)
+    at = -1
+    if row.quote:
+        at = flat.lower().find(_squash(row.quote).strip("\"'.… "))
+    if at < 0 and not isinstance(row.value, bool):
+        needle = _fmt_num(row.value)
+        at = flat.find(needle) if needle else -1
+    if at < 0:
+        return "(neither the quote nor the value was found in the cited file)"
+    return "..." + flat[max(0, at - width // 2): at + width // 2].strip() + "..."
+
+
+def _fmt_num(v) -> str:
+    if isinstance(v, float):
+        return f"{v:g}"
+    return str(v)
+
+
+def cited_value_issues(rows: list[Row], read: Callable[[str], bytes], limit: int = 20) -> list[Issue]:
+    """Each row's value must appear in the file the row cites. `read(path)` fetches the file's bytes.
+
+    Checks the whole file, not the cited location: a location is free text ('p3 table 2', 'B7'). Rows without
+    a source file are not checked here. Findings are reported, never used to choose between two answers."""
+    cache: dict[str, tuple[str | None, list[float]]] = {}
+    issues: list[Issue] = []
+    for r in rows:
+        if not r.source_file or len(issues) >= limit:
+            continue
+        if r.source_file not in cache:
+            text = None
+            try:
+                with tempfile.TemporaryDirectory() as tmp:
+                    dest = Path(tmp) / ("cited" + (Path(r.source_file).suffix or ".bin"))
+                    dest.write_bytes(read(r.source_file))
+                    text = file_text(dest)
+            except Exception as e:                       # the file is not readable: say so once
+                issues.append(Issue("minor", "traceability", r.source_file, "cited file could not be read",
+                                    repr(e)[:120], "cite a file that exists in the task's files"))
+                cache[r.source_file] = (None, [])
+                continue
+            cache[r.source_file] = (text, numbers_in(text) if text is not None else [])
+            if text is None:
+                issues.append(Issue("minor", "traceability", r.source_file,
+                                    "cited file is not readable as text here, so its values were not checked", "", ""))
+        text, nums = cache[r.source_file]
+        if text is not None and r.quote and not quote_in_text(r.quote, text):
+            issues.append(Issue("major", "traceability", r.source_file,
+                                f"the quote for {r.quantity} does not appear in the cited file: {r.quote[:80]!r}",
+                                f"cited location: {r.location or '(none)'}",
+                                "copy the quote from the file as it prints it, or correct the citation"))
+        if text is not None and not value_in_text(r.value, text, nums):
+            issues.append(Issue("major", "traceability", r.source_file,
+                                f"{r.quantity} = {r.value} {r.unit} does not appear in the cited file".replace("  ", " "),
+                                f"cited location: {r.location or '(none)'}",
+                                "re-read the file and correct the value or the citation"))
+    return issues
+
+
+# ------------------------------------------------------------------ the Critic
+RANK = {"blocker": 0, "major": 1, "minor": 2}
+
+
 class Critic:
-    """Auditor-protocol object: audit(items) -> AuditOutcome. `inner` is an optional LLMAuditor for unverified items."""
-    always_review = True
+    """Deterministic review of the deliverables. `review()` returns every finding; `blocking()` the ones that matter."""
 
-    def __init__(self, client: LLMClient, workdir: str | Path, spec_text: str, deliverables: list[str], cfg: Config,
-                 final_message: Callable[[], str] | None = None, inner=None):
-        self.client, self.workdir, self.spec = client, Path(workdir), spec_text
-        self.deliverables, self.cfg = deliverables, cfg
-        self.final_message = final_message or (lambda: "")
-        self.inner = inner
-        self.rounds = 0
-        self.last_fp = ""
-        self.max_rounds = getattr(cfg, "max_reviews", 3)
-
-    # ------------------------------------------------------------------ pieces
-    def fingerprint(self) -> str:
-        h = hashlib.sha1()
-        h.update(self.final_message().encode())
-        for rel in self.deliverables:
-            p = self.workdir / rel
-            h.update(rel.encode())
-            if p.is_file():
-                h.update(p.read_bytes())
-            elif p.is_dir():
-                for q in sorted(p.rglob("*")):
-                    if q.is_file():
-                        h.update(str(q.relative_to(p)).encode() + q.read_bytes())
-        return h.hexdigest()
+    def __init__(self, workdir: str | Path, spec_text: str, deliverables: list[str],
+                 final_message: Callable[[], str] | None = None):
+        self.workdir, self.spec, self.deliverables = Path(workdir), spec_text, list(deliverables)
+        self.final_message = final_message          # None: no final message to judge (the harness writes its own)
 
     def inspect(self) -> list[FileReport]:
         return [inspect_path(self.workdir / rel, rel) for rel in self.deliverables]
@@ -500,84 +574,47 @@ class Critic:
                 names.add(Path(r.name).name.lower())
         return names
 
-    def _final_message_issues(self, spec: str, produced: set[str]) -> list[Issue]:
-        msg = self.final_message().strip()
+    def _final_message_issues(self, produced: set[str]) -> list[Issue]:
+        msg = (self.final_message() if self.final_message else "").strip()
+        if self.final_message is None:
+            return []
         if not msg:
-            return [Issue("major", "final_message", "final message",
-                          "no final message: rubric graders read it next to the files",
+            return [Issue("major", "final_message", "final message", "no final message: graders read it next to the files",
                           "", "end with a summary of what was delivered, key results, assumptions and caveats")]
-        spec_names = {m.group(0).lower() for m in FILENAME.finditer(spec)}
+        spec_names = {m.group(0).lower() for m in FILENAME.finditer(self.spec)}
         stray = sorted({m.group(0).lower() for m in FILENAME.finditer(msg)} - produced - spec_names)
         if stray and produced:
             return [Issue("major", "final_message", "final message", "it names files that are not in the deliverable",
                           ", ".join(stray[:5]), "correct the message or add the files")]
         return []
 
-    def _files_block(self, reports: list[FileReport]) -> str:
-        chunks, used = [], 0
-        for r in reports:
-            flag = " [UNREADABLE HERE: judge existence only]" if r.limited else ""
-            body = r.summary
-            if used + len(body) > TOTAL_CHARS:
-                body = body[:max(TOTAL_CHARS - used, 0)] + "\n... [total size limit reached]"
-            used += len(body)
-            chunks.append(f"=== {r.name} ({r.kind}, {r.size} bytes){flag} ===\n{body}")
-        return "\n\n".join(chunks)
+    def _stub_issues(self) -> list[Issue]:
+        out = []
+        for rel in self.deliverables:
+            p = self.workdir / rel
+            if not p.exists():
+                continue                                  # inspect_path already reports a missing file
+            for f in scan_path(p, rel):
+                if "placeholder text" not in f:           # those are reported by the inspection already
+                    out.append(Issue("major", "completeness", rel, f))
+        return out
 
-    def _model_issues(self, reports: list[FileReport], auto: list[Issue]) -> tuple[list[Issue], int, float]:
-        found = "\n".join(f"- {i.line()}" for i in auto) or "(none)"
-        user = (f"TASK AND STANDARDS\n\n{_clip(self.spec, SPEC_CHARS)}\n\n"
-                f"AUTOMATIC INSPECTION FINDINGS\n{found}\n\n"
-                f"DELIVERABLE CONTENTS\n\n{self._files_block(reports)}\n\n"
-                f"AUTHOR'S FINAL MESSAGE\n{self.final_message().strip() or '(empty)'}")
-        tokens, cost = 0, 0.0
-        for _ in range(2):   # one retry on unparseable output
-            try:
-                r = self.client.chat(CRITIC_SYSTEM, [{"role": "user", "content": user}], [], effort=self.cfg.effort_for("audit"))
-            except LLMError:
-                break
-            tokens += r.tokens_in + r.tokens_out
-            cost += self.client.cost(r)
-            try:
-                return _parse_issues(r.text), tokens, cost
-            except (ValueError, AttributeError):
-                continue
-        return [], tokens, cost
-
-    def _inner(self, items) -> AuditOutcome:
-        if self.inner is not None and items:
-            return self.inner.audit(items)
-        return AuditOutcome(passed=True)
-
-    # ------------------------------------------------------------------ Auditor protocol
-    def audit(self, items) -> AuditOutcome:
+    def review(self) -> list[Issue]:
         try:
-            return self._audit(items)
-        except LLMError:
-            raise                                    # model outages are handled by the caller (entry.py)
-        except Exception:                            # a reviewer bug must never crash or block the run
-            return self._inner(items)
+            reports = self.inspect()
+            issues = [i for r in reports for i in r.issues]
+            produced = self.produced_names(reports)
+            issues += naming_issues(self.spec, produced) + self._final_message_issues(produced) + self._stub_issues()
+        except Exception as e:                            # a reviewer bug must never crash or block the run
+            return [Issue("minor", "format", "critic", f"the review itself failed: {e!r}"[:200])]
+        return issues
 
-    def _audit(self, items) -> AuditOutcome:
-        fp = self.fingerprint()
-        if self.rounds >= self.max_rounds or (self.rounds > 0 and fp == self.last_fp):
-            return self._inner(items)       # review budget spent, or nothing changed since the last review
-        self.rounds += 1
-        self.last_fp = fp
-        reports = self.inspect()
-        auto = [i for r in reports for i in r.issues]
-        auto += naming_issues(self.spec, self.produced_names(reports))
-        auto += self._final_message_issues(self.spec, self.produced_names(reports))
-        model, tokens, cost = self._model_issues(reports, auto)
-        every = auto + model
-        rank = {"blocker": 0, "major": 1, "minor": 2}
-        blocking = sorted((i for i in every if i.severity in ("blocker", "major")), key=lambda i: rank[i.severity])
-        seen, lines = set(), []
-        for i in blocking:
+    @staticmethod
+    def blocking(issues: list[Issue]) -> list[Issue]:
+        seen, out = set(), []
+        for i in sorted((i for i in issues if i.severity in ("blocker", "major")), key=lambda i: RANK[i.severity]):
             key = (i.where, i.problem[:60].lower())
             if key not in seen:
                 seen.add(key)
-                lines.append(i.line())
-        inner = self._inner(items)
-        lines = lines[:MAX_ISSUES_BACK] + list(inner.issues)
-        return AuditOutcome(passed=not lines, issues=lines, tokens=tokens + inner.tokens, cost=cost + inner.cost)
+                out.append(i)
+        return out

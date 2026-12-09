@@ -67,40 +67,40 @@ def test_400_is_not_retried_and_not_transient():
         f.close()
 
 
-# ------------------------------------------------------------------ Tester retry
-def test_tester_is_retried_then_succeeds(monkeypatch):
+# ------------------------------------------------------------------ planner retry
+def test_plan_is_retried_then_succeeds(monkeypatch):
     calls, sleeps, logs = [], [], []
 
-    def fake(client, tb, inst, effort):
+    def fake(*a, **k):
         calls.append(1)
-        if len(calls) < 3:
-            raise LLMError("request failed after 6 attempts: HTTP 503", transient=True)
-        return ["/app/out/x.md"], [{"id": "c1"}], 5, 0.1
+        if len(calls) < 2:
+            raise LLMError("request failed: HTTP 503", transient=True)
+        return "PLAN"
 
-    monkeypatch.setattr(entry, "explore_and_extract", fake)
-    got = entry.run_tester(None, None, "task", "high", logs.append, sleep=sleeps.append)
-    assert got[0] == ["/app/out/x.md"] and len(calls) == 3 and len(sleeps) == 2 and len(logs) == 2
-
-
-def test_tester_gives_up_returns_none(monkeypatch):
-    monkeypatch.setattr(entry, "explore_and_extract", lambda *a: (_ for _ in ()).throw(ValueError("empty")))
-    assert entry.run_tester(None, None, "t", "high", sleep=lambda s: None, attempts=2) is None
+    monkeypatch.setattr(entry, "run_planner", fake)
+    got = entry.plan_with_retries(None, None, "task", "high", tally=None, log=logs.append, sleep=sleeps.append)
+    assert got == "PLAN" and len(calls) == 2 and len(sleeps) == 1 and len(logs) == 1
 
 
-def test_tester_does_not_wait_when_time_is_short(monkeypatch):
-    monkeypatch.setattr(entry, "explore_and_extract", lambda *a: (_ for _ in ()).throw(LLMError("x")))
+def test_plan_gives_up_returns_none(monkeypatch):
+    monkeypatch.setattr(entry, "run_planner", lambda *a, **k: (_ for _ in ()).throw(ValueError("empty")))
+    assert entry.plan_with_retries(None, None, "t", "high", tally=None, sleep=lambda s: None, attempts=2) is None
+
+
+def test_plan_does_not_wait_when_time_is_short(monkeypatch):
+    monkeypatch.setattr(entry, "run_planner", lambda *a, **k: (_ for _ in ()).throw(LLMError("x")))
     sleeps = []
-    assert entry.run_tester(None, None, "t", "high", sleep=sleeps.append, time_left=lambda: 100) is None
+    assert entry.plan_with_retries(None, None, "t", "high", tally=None, sleep=sleeps.append, time_left=lambda: 100) is None
     assert sleeps == []
 
 
-def test_unverified_run_is_never_reported_clean():
-    msg = entry.compose_final("done", {"stop_reason": "clean", "hard_fail": []}, ["/a/b.md"], [], degraded=True)
-    assert "NOT VERIFIED" in msg and "stop reason: unverified" in msg and "stop reason: clean" not in msg
-    ok = entry.compose_final("done", {"stop_reason": "clean", "hard_fail": []}, [], [{"id": "c", "text": "t"}])
-    assert "stop reason: clean" in ok and "NOT VERIFIED" not in ok
-    bad = entry.compose_final("x", {"stop_reason": "retry_cap", "hard_fail": ["no_stubs"]}, [], [])
-    assert "no_stubs (placeholder" in bad
+def test_unchecked_run_is_never_reported_as_cross_checked():
+    msg = entry.compose_final("done", ["/a/b.md"], entry.Outcome(mode="alone"))
+    assert "not independently checked" in msg and "agree" not in msg
+    failed = entry.compose_final("done", [], entry.Outcome(mode="full"))
+    assert "not independently checked" in failed
+    unplanned = entry.compose_final("done", [], entry.Outcome(mode="full", plan_ok=False))
+    assert "without a plan" in unplanned
 
 
 # ------------------------------------------------------------------ stubs

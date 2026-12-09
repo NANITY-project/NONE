@@ -1,4 +1,12 @@
-"""LLMWriter: implements Writer.step for the controller with a tool-calling model.
+"""The model's working loop.
+
+`run_step` is what the pipeline in entry.py uses: ONE step in a FRESH context (system prompt, one user message),
+tool turns until the model replies without calling a tool. Nothing is carried between steps except what the caller
+puts in the next user message, so input tokens do not grow with the length of the task.
+
+`LLMWriter` below is the older controller-driven writer (one growing conversation); only `cli.py` still uses it.
+
+LLMWriter: implements Writer.step for the controller with a tool-calling model.
 
 One controller step = one burst of model turns (up to cfg.max_tool_turns) ending when the model stops
 calling tools. The controller then runs the full check suite and sends failures back via `inbox`.
@@ -15,6 +23,7 @@ import hashlib
 import json
 import re
 import time
+from dataclasses import dataclass
 from typing import Callable
 
 from .config import Config
@@ -159,3 +168,93 @@ class LLMWriter:
         notes = (texts[-1] if texts else "").strip().splitlines()
         return StepOutput(tokens=tokens, cost=cost, tool_sig=sig, claims_done=claims_done,
                           notes=(notes[0][:200] if notes else f"{len(sigs)} tool calls"))
+
+
+# ====================================================================================== fresh-context steps
+@dataclass
+class StepResult:
+    text: str = ""            # the model's final reply
+    tokens: int = 0
+    cost: float = 0.0
+    turns: int = 0
+    stop: str = "done"        # done | max_turns | time
+
+
+def _trace_turn(trace: Callable[[str], None], client, resp, secs: float) -> None:
+    calls = "; ".join(f"{c.name}({json.dumps(c.args)[:150]})" for c in resp.tool_calls)
+    trace(f"[model {client.model}] {secs:.0f}s, {resp.tokens_in} in / {resp.tokens_out} out, "
+          f"stop={resp.stop}\n{resp.text[:2000]}" + (f"\ncalls: {calls}" if calls else ""))
+
+
+def _shorten(messages: list[dict]) -> bool:
+    """Cut long old tool results (the endpoint said the context is full)."""
+    cut = False
+    for m in messages:
+        if m["role"] == "tool" and len(m["content"]) > 2 * CUT_KEEP:
+            m["content"] = m["content"][:CUT_KEEP] + "\n[... cut to save context; run the tool again if needed]"
+            cut = True
+    return cut
+
+
+def run_step(client: LLMClient, tools, system: str, user: str, effort: str = "high", *, max_turns: int = 40,
+             time_left: Callable[[], float | None] | None = None, trace: Callable[[str], None] | None = None,
+             finish: str = "") -> StepResult:
+    """One step in a fresh context. `tools` has specs() and run(name, args), or is None for a step with no tools.
+
+    Ends when the model replies without a tool call. If it runs out of turns or time first and `finish` is given,
+    one last tool-less call asks for the reply the caller needs (for example the JSON tables). LLMError propagates:
+    the client has already waited out transient failures, so what reaches here is not worth retrying in place."""
+    messages: list[dict] = [{"role": "user", "content": user}]
+    specs = tools.specs() if tools is not None else []
+    res = StepResult()
+    nudges = overflow = 0
+
+    def ask(use_tools: bool, timeout: float | None = None):
+        t0 = time.monotonic()
+        r = client.chat(system, messages, specs if use_tools else [], effort=effort, timeout=timeout)
+        if trace:
+            _trace_turn(trace, client, r, time.monotonic() - t0)
+        res.tokens += r.tokens_in + r.tokens_out
+        res.cost += client.cost(r)
+        messages.append(r.assistant_message())
+        return r
+
+    while res.turns < max_turns:
+        left = time_left() if time_left else None
+        if left is not None and left < STOP_MARGIN_SEC:
+            res.stop = "time"
+            break
+        try:
+            r = ask(True, None if left is None else max(left - 120, 30))
+        except LLMError as e:
+            if CONTEXT_FULL.search(str(e)) and overflow < 2:
+                overflow += 1
+                if _shorten(messages):
+                    continue
+            raise
+        res.turns += 1
+        if r.text:
+            res.text = r.text
+        if not r.tool_calls:
+            if (r.stop in CUT_STOPS or not r.text.strip()) and nudges < MAX_NUDGES:    # truncated or empty reply
+                nudges += 1
+                messages.append({"role": "user", "content": "Your last reply hit the output limit and was discarded. Make "
+                                 "shorter tool calls and split large files into several writes." if r.stop in CUT_STOPS
+                                 else "Continue the task, and finish with the reply asked for."})
+                continue
+            return res
+        nudges = 0
+        for c in r.tool_calls:
+            out = tools.run(c.name, c.args)
+            if trace:
+                trace(f"[tool {c.name}] {json.dumps(c.args)[:300]}\n-> {out[:600]}")
+            messages.append({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": out})
+    else:
+        res.stop = "max_turns"
+    left = time_left() if time_left else None
+    if finish and (left is None or left > 60):
+        messages.append({"role": "user", "content": finish})
+        r = ask(False, None if left is None else max(left - 30, 30))
+        if r.text:
+            res.text = r.text
+    return res

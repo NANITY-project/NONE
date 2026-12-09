@@ -132,9 +132,12 @@ def make_plan(client: LLMClient, spec_text: str, checklist: list[dict],
 
 
 # ------------------------------------------------------------------ verifiers -> checks
-def run_verifier(script: Path, workdir: Path, params_path: Path, timeout: int) -> CheckResult:
+def run_verifier(script: Path, workdir: Path, params_path: Path, timeout: int,
+                 results_path: Path | None = None) -> CheckResult:
     root = str(Path(__file__).resolve().parents[1])     # repo root, so verifiers can `import ple_harness.engines`
     env = {**os.environ, "PLE_PARAMS": str(params_path), "PLE_ROOT": str(workdir), "PLE_HARNESS_ROOT": root}
+    if results_path is not None:     # the numbers under test: {quantity: {"value", "unit"}} of one division
+        env["PLE_RESULTS"] = str(results_path)
     try:
         p = subprocess.run([sys.executable, str(script)], cwd=workdir, env=env, capture_output=True,
                            text=True, timeout=timeout, errors="replace")
