@@ -14,6 +14,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from typing import Callable
 
 from .config import Config
@@ -34,8 +35,9 @@ class LLMWriter:
     def __init__(self, client: LLMClient, toolbox, cfg: Config, prefix: str,
                  post_step: Callable[[], None] | None = None,
                  time_left: Callable[[], float | None] | None = None,
-                 display_files: list[str] | None = None):
+                 display_files: list[str] | None = None, trace: Callable[[str], None] | None = None):
         self.client, self.tools, self.cfg = client, toolbox, cfg
+        self.trace = trace           # debug only: called with one readable line block per model turn / tool result
         self.ctx = Context(prefix=prefix)
         self.post_step, self.time_left = post_step, time_left
         self.display_files = display_files   # deliverable names as the model should see them
@@ -87,6 +89,11 @@ class LLMWriter:
                          "a short summary and stop.")
         return "\n\n".join(parts)
 
+    def _trace_turn(self, resp, secs: float) -> None:
+        calls = "; ".join(f"{c.name}({json.dumps(c.args)[:150]})" for c in resp.tool_calls)
+        self.trace(f"[model {self.client.model}] {secs:.0f}s, {resp.tokens_in} in / {resp.tokens_out} out, "
+                   f"stop={resp.stop}\n{resp.text[:2000]}" + (f"\ncalls: {calls}" if calls else ""))
+
     # ------------------------------------------------------------------ the step
     def step(self, inp: StepInput) -> StepOutput:
         try:
@@ -107,8 +114,11 @@ class LLMWriter:
                 break
             call_timeout = None if left is None else max(left - 120, 30)
             try:
+                t0 = time.monotonic()
                 resp = self.client.chat(self.ctx.prefix, self.ctx.messages, self.tools.specs(),
                                         effort=inp.effort, timeout=call_timeout)
+                if self.trace:
+                    self._trace_turn(resp, time.monotonic() - t0)
                 self.llm_errors = 0
             except LLMError as e:
                 if CONTEXT_FULL.search(str(e)) and overflow_retries < 2:
@@ -141,6 +151,8 @@ class LLMWriter:
             nudges = 0
             for c in resp.tool_calls:
                 result = self.tools.run(c.name, c.args)
+                if self.trace:
+                    self.trace(f"[tool {c.name}] {json.dumps(c.args)[:300]}\n-> {result[:600]}")
                 sigs.append(f"{c.name}:{json.dumps(c.args, sort_keys=True)}")
                 self.ctx.messages.append({"role": "tool", "tool_call_id": c.id, "name": c.name, "content": result})
         sig = hashlib.sha1("|".join(sigs).encode()).hexdigest()[:12] if sigs else ""
