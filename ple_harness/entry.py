@@ -13,6 +13,7 @@ import os
 import random
 import re
 import shlex
+import sys
 import time
 from pathlib import Path
 
@@ -62,6 +63,14 @@ def split_deliverables(remote: Remote, paths: list[str]) -> tuple[list[str], lis
         except Exception:
             pass
     return [p for p in paths if p not in dirs], [p for p in paths if p in dirs]
+
+
+def _make_trace(remote):
+    """DEBUG_TRACE=1: show every model turn and tool result as it happens (container stderr and the evaluator log)."""
+    def trace(text: str) -> None:
+        print(text, file=sys.stderr, flush=True)
+        remote.log(text)
+    return trace
 
 
 def _brief(checklist: list[dict]) -> str:
@@ -187,8 +196,11 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
         mirror.pull(files)
         remote.set_final(writer_box["w"].last_text)
 
+    trace = _make_trace(remote) if os.environ.get("DEBUG_TRACE") == "1" else None   # debugging only
+    if trace and hasattr(client, "log_hook"):
+        client.log_hook = remote.log
     writer = LLMWriter(client, writable, cfg, prefix, post_step=after_step, time_left=remote.time_left,
-                       display_files=deliverables)
+                       display_files=deliverables, trace=trace)
     writer_box["w"] = writer
     spec = instruction + (f"\n\nCONSTRAINT CHECKLIST\n{_brief(checklist)}" if checklist else "")
     auditor = LLMAuditor(client, root, spec, cfg.deliverables, cfg) if checklist and files else None
