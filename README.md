@@ -13,15 +13,20 @@ Per task (the "new design", one model, no writer/auditor/tester roles, checking 
    retrieving only entries that match the step. Writes the deliverables and its own input table.
 4. **Compare** (`compare.py`, code): inputs first, then results, unit conversion, stated tolerance. Both sides are
    graded (`grade.py`: critic checks plus verifier results; no answer key, no winner).
-5. **Repair**: RAW sees the engine answer and the grading, repairs once and decides per difference which side is wrong.
+5. **Repair**: RAW sees the engine answer and the grading, repairs (a second round only while it still makes progress; `PLE_REPAIR_ROUNDS`, default 2) and gives one verdict per numbered difference; ids left without a verdict get one follow-up and are otherwise listed in the final message.
    If the repair makes blocking findings worse, the earlier files are restored.
 
-Input errors: each input row carries a verbatim quote that code checks against the cited file; on an input difference RAW is shown the text around both citations; calculators flag inputs outside a plausible range and list each parameter's expected unit; every input mismatch is appended to `state/input_mismatches.jsonl`.
+Input errors: each input row carries a verbatim quote that code checks against the cited file; on an input difference RAW is shown the text around both citations; calculators flag inputs outside a plausible range and list each parameter's expected unit; every input mismatch is appended to `state/input_mismatches.jsonl` (and to the evaluator log when `DEBUG_TRACE=1`).
 
 Every division and step starts with a fresh context carrying only the task, brief, current step and saved values.
 Numbers with no calculator or verifier behind them are listed as unverified in the final message.
 `PLE_MODE=alone|plan|full` runs the design's three-way ablation on one fixed model (model alone, with planning, full).
-`DEBUG_FALLBACK_MODELS` and `DEBUG_TRACE` belong in `local.env` only, never in a submission.
+`DEBUG_FALLBACK_MODELS` and `DEBUG_TRACE` do **not** work from `local.env`: the kit forwards no `--env-file` variable to the serve
+container. For a debug run put them under `env:` in `submission.yaml`, and take them out again before a real submission:
+`python scripts/presubmit.py` fails if any `DEBUG_*` variable, a `model_base_url`, a `PLE_MODE` other than `full`, or a `model_api`
+that is not `google-cloud/<id>` is still there. With `DEBUG_TRACE=1` the comparison, the per-difference verdicts and the input
+mismatches are also written to the evaluator log (`agent/serve.log` in the kit's output), because the harness's own state folder
+is a temp dir that disappears with the container.
 
 | File | Role |
 |---|---|

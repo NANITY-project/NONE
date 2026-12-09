@@ -134,11 +134,22 @@ Then divide the work into 3 to 8 steps, in order. A step is one sentence saying 
 reads or produces. Each step will be done by a worker that sees only the task, your brief, that one step and the numbers saved
 by earlier steps, so make each step stand on its own.
 
+Also write the REGISTER: break the task into its individual requirements, one item for each separate thing a grader could
+check (one file, one worksheet, one table, one calculation, one rule), however many that makes (30 or more is normal), and
+assign each to the step that delivers it. An item has two parts that must not repeat each other:
+- "original": the task's own words for it, copied VERBATIM from the task text (code checks that they occur there).
+- "details": what the task does NOT say and the worker needs: how to do it (the process, in order), where the data is, set-up
+  notes (tools and libraries to use, file layout), checks that show it is right, and the usual mistakes. Never just restate the
+  original in other words; an item whose details add nothing is useless.
+Give an item "file" when it is one deliverable file.
+
 When finished, reply with ONLY a JSON object (no prose, no code fences):
 {"requirements": ["what a correct answer must contain or satisfy, with numbers and units", ...],
  "input_files": [{"path": "/abs/path", "holds": "what it contains"}, ...],
  "deliverables": ["/abs/path/one", ...],
- "steps": ["step one", "step two", ...]}"""
+ "steps": ["step one", "step two", ...],
+ "register": [{"id": "R1", "original": "words copied from the task", "details": "how to do it, set-up, checks, pitfalls",
+               "file": "/abs/path or empty", "step": 1}, ...]}"""
 
 ENGINE_STEP_SYSTEM = """You are the engine division. You do ONE step of a task: find the numbers and compute the results with the engines,
 and record them. You write NO deliverable files and change nothing in the task container; you may read it freely (bash for ls,
@@ -194,6 +205,8 @@ REPAIR_SYSTEM = """You are the RAW division, repairing once. You wrote the deliv
 calculators) worked the same task WITHOUT seeing your work, and code compared the two answers. You now see its answer, the
 comparison and the grading of both.
 
+- Every difference in the comparison has a number (#1, #2, ...). You must give exactly one decision for EVERY number, none skipped:
+  code checks the list and asks again for any you leave out.
 - For each difference decide which side is wrong, from the source files: re-read the cited file, redo the arithmetic. Do not trust
   either side. Both divisions are the same model and may misread a source the same way; the grading shows which checks each side
   passed, not which answer is true. A match means no disagreement was found, nothing more.
@@ -209,7 +222,7 @@ comparison and the grading of both.
 
 When finished, reply with ONLY a JSON object (no prose, no code fences): your corrected FULL tables and one decision per difference.
 {"inputs": [...], "results": [...],
- "decisions": [{"quantity": "...", "wrong_side": "raw" | "engine" | "neither" | "unclear", "reason": "one line with the evidence"}],
+ "decisions": [{"id": 1, "quantity": "...", "wrong_side": "raw" | "engine" | "neither" | "unclear", "reason": "one line with the evidence"}],
  "note": "one line"}
 The rows of inputs and results have the same fields as before: quantity, value, unit, source_file, location and quote (inputs), basis (results)."""
 

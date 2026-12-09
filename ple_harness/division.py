@@ -155,6 +155,60 @@ def _parse_repair(text: str) -> Repair:
     return Repair(parse_rows(data.get("inputs")), parse_rows(data.get("results")), dec, str(data.get("note", "")).strip())
 
 
+VERDICTS = ("raw", "engine", "neither", "unclear")
+
+
+def judged_ids(items: list[dict], decisions: list[dict]) -> dict[int, dict]:
+    """Which numbered differences have a usable decision. A decision counts when its id is in the list and wrong_side is
+    one of the four verdicts; with no id, the quantity name pairs it with the item that has that name (once)."""
+    from .tables import norm_name
+    by_id = {it["id"]: it for it in items}
+    by_name: dict[str, list[int]] = {}
+    for it in items:
+        by_name.setdefault(norm_name(it["quantity"]), []).append(it["id"])
+    out: dict[int, dict] = {}
+    for d in decisions:
+        side = str(d.get("wrong_side", "")).strip().lower()
+        if side not in VERDICTS:
+            continue
+        try:
+            n = int(d["id"]) if d.get("id") not in (None, "") else None
+        except (TypeError, ValueError):
+            n = None
+        if n is None:
+            free = [i for i in by_name.get(norm_name(str(d.get("quantity", ""))), []) if i not in out]
+            n = free[0] if free else None
+        if n in by_id and n not in out:
+            out[n] = {**d, "id": n, "wrong_side": side}
+    return out
+
+
+def complete_decisions(client: LLMClient, items: list[dict], decisions: list[dict], context: str, effort: str, tally: Tally,
+                       log: Callable[[str], None] = lambda m: None) -> tuple[list[dict], list[dict]]:
+    """(decisions that cover as many ids as possible, items still without a verdict). One tool-less follow-up for the ids
+    the repair skipped; it sees the comparison and the repair's own note, not a new investigation. Never raises."""
+    done = judged_ids(items, decisions)
+    missing = [it for it in items if it["id"] not in done]
+    if missing:
+        ask = ("You gave no decision for these numbered differences. Reply with ONLY a JSON list, one object per number: "
+               '{"id": n, "wrong_side": "raw" | "engine" | "neither" | "unclear", "reason": "one line"}. '
+               "Use \"unclear\" when you could not decide; do not leave a number out.\n\n"
+               + "\n".join(f"#{it['id']} {it['text']}" for it in missing))
+        try:
+            r = client.chat(REPAIR_SYSTEM, [{"role": "user", "content": context}, {"role": "assistant", "content": "(repair done)"},
+                                            {"role": "user", "content": ask}], [], effort=effort)
+            tally.add(None, r.tokens_in + r.tokens_out, client.cost(r))
+            data = parse_json_block(r.text)
+            if isinstance(data, dict):
+                data = data.get("decisions") or []
+            extra = [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
+            done = judged_ids(items, decisions + extra)
+        except Exception as e:                           # the verdicts are bookkeeping: a failure must not undo the repair
+            log(f"verdict follow-up failed: {e}"[:300])
+    final = [done[it["id"]] for it in items if it["id"] in done]
+    return final, [it for it in items if it["id"] not in done]
+
+
 def repair_message(instruction: str, brief: str, deliverables: list[str], raw_in: list[Row], raw_res: list[Row],
                    eng_in: list[Row], eng_res: list[Row], comparison: str, grading: str, excerpts: str = "") -> str:
     return "\n\n".join([

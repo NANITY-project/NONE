@@ -16,6 +16,13 @@ from .checks import CheckContext, CheckResult
 PLACEHOLDER = re.compile(
     r"\b(?:TODO|TBD|FIXME|XXX+|lorem ipsum|to be determined|placeholder|prose goes here|"
     r"(?:insert|add|enter|your|write)\b[^\n|]{0,30}\bhere)\b|\bprose\s*(?:\.{3}|\u2026)", re.I)
+# the deliverable admits it is not the real thing ("dummy geometry", "approximated dimensions", "sample values").
+# Narrow on purpose: "approximated" or "sample" alone are normal engineering words.
+SELF_ADMIT = re.compile(
+    r"\b(?:dummy|mock(?:-?up)?|fake|stand-?in|stubbed?|hard-?coded placeholder|"
+    r"approximat\w+\s+(?:dimensions?|geometry|values?|layout|coordinates)|"
+    r"sample\s+(?:data|values?|drawing|geometry|output|layout)|"
+    r"not\s+(?:actually\s+)?(?:computed|calculated|verified))\b", re.I)
 # a whole line (or table cell) that is only an ellipsis / bracketed filler
 FILLER_LINE = re.compile(r"^\s*(?:[-*>#\s]*)(?:prose\s*(?:\.{3}|…)|\.{3,}|…|<\s*(?:\.{3}|…|[\w ]{1,20})\s*>|\[\s*(?:\.{3}|…)\s*\]|TBD|TODO|N/?A\??)\s*$", re.I)
 HEADING = re.compile(r"^\s{0,3}(#{1,6})\s+\S")
@@ -34,6 +41,8 @@ def scan_text(name: str, text: str, ext: str = "txt") -> list[str]:
     out: list[str] = []
     for m in list(PLACEHOLDER.finditer(text))[:3]:
         out.append(f"{name}: placeholder text '{_snip(text, m)}'")
+    for m in list(SELF_ADMIT.finditer(text))[:2]:
+        out.append(f"{name}: placeholder text (self-admitted) '{_snip(text, m)}'")
     lines = text.splitlines()
     filler = [l.strip() for l in lines if FILLER_LINE.match(l) and l.strip()]
     if filler and ext in ("md", "txt", "html"):

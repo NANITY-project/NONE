@@ -42,6 +42,24 @@ def _clip(text: str, limit: int = 6000) -> str:
     return text[:half] + f"\n... [{len(text) - limit} chars omitted] ...\n" + text[-half:]
 
 
+def arg_error(name: str, specs: list[dict], args, err: Exception) -> str:
+    """The error for a call with the wrong arguments: the expected names and one example, so the model fixes it at once.
+    A TypeError raised INSIDE a tool (not by the call itself) keeps its own text."""
+    spec = next((x for x in specs if x["name"] == name), None)
+    if spec is None or not isinstance(args, dict):
+        return f"ERROR: bad arguments for {name}: {err}"
+    props, required = spec["parameters"].get("properties", {}), spec["parameters"].get("required", [])
+    got = set(args)
+    if not (set(required) - got) and not (got - set(props)):
+        return f"ERROR: {name} failed: {err}"
+    example = {k: ("<" + str(v.get("type", "value")) + ">") for k, v in props.items() if k in required}
+    missing, extra = sorted(set(required) - got), sorted(got - set(props))
+    return (f"ERROR: bad arguments for {name}. " + (f"Missing: {', '.join(missing)}. " if missing else "")
+            + (f"Not accepted: {', '.join(extra)}. " if extra else "")
+            + f"Arguments are: {', '.join(f'{k} (required)' if k in required else k for k in props)}. "
+            + f"Example: {json.dumps(example)}")
+
+
 class Toolbox:
     def __init__(self, workdir: str | Path, params: ParamStore, bash_timeout: int = 300):
         self.workdir = Path(workdir).resolve()
@@ -78,7 +96,7 @@ class Toolbox:
                 return f"ERROR: unknown tool {name!r}"
             return fn(**args)
         except TypeError as e:
-            return f"ERROR: bad arguments for {name}: {e}"
+            return arg_error(name, self.specs(), args, e)
         except Exception as e:  # tool errors go back to the model, they never crash the run
             return f"ERROR: {e}"
 

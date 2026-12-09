@@ -49,6 +49,8 @@ class SideGrade:
     side: str                                  # "engine" | "raw"
     issues: list[Issue] = field(default_factory=list)
     verifiers: list[VerifierOutcome] = field(default_factory=list)
+    unsupported: list[str] = field(default_factory=list)      # results with no calculator or passing verifier behind them
+    assertions: list[str] = field(default_factory=list)       # results whose "basis" only asserts, with no formula or source
 
     def failed_hard(self) -> list[VerifierOutcome]:
         return [v for v in self.verifiers if v.verified and v.hard and not v.passed]
@@ -64,6 +66,12 @@ class SideGrade:
         shown = Critic.blocking(self.issues)
         lines += [f"  finding: {i.line()}" for i in shown[:10]] or ["  no blocking findings"]
         lines += [f"  check {v.line()}" for v in self.verifiers] or ["  (no checks)"]
+        if self.assertions:
+            lines.append("  results whose basis only asserts, with no formula, calculator or source (compute them or say they are "
+                         "unchecked): " + "; ".join(self.assertions[:10]))
+        if self.unsupported:
+            lines.append(f"  results with no calculator or passing verifier behind them ({len(self.unsupported)}), treat as "
+                         "unchecked: " + ", ".join(self.unsupported[:15]) + (" ..." if len(self.unsupported) > 15 else ""))
         return "\n".join(lines)
 
 
@@ -151,3 +159,18 @@ def unverified_quantities(raw_results: list[Row], engine_results: list[Row], cmp
     covered = {norm_name(q) for v in (raw_grade.verifiers if raw_grade else []) if v.verified and v.passed
                for q in v.quantities}
     return [r.quantity for r in raw_results if norm_name(r.quantity) not in agreed | covered]
+
+
+# ------------------------------------------------------------------ the grade says which results nothing backs
+SUPPORTED_BASIS = re.compile(r"[0-9=*/+^]|\b(?:sqrt|sum|min|max|read from|taken from|from the|table|clause|section|eq(?:uation)?\.?|per|"
+                             r"python|script|numpy|scipy|computed|calculated|summed|counted)\b", re.I)
+
+
+def mark_unsupported(grade: SideGrade, raw_results: list[Row], engine_results: list[Row], cmp: Comparison | None) -> SideGrade:
+    """Put the unverified results inside the grade (B11), where the repair and the final message both read them.
+    `assertions`: a result whose basis states a conclusion without a formula, calculator or source ("all rows cite valid
+    documents"): nothing was computed. `unsupported`: no calculator-backed agreement and no passing verifier."""
+    grade.unsupported = unverified_quantities(raw_results, engine_results, cmp, grade)
+    grade.assertions = [f"{r.quantity} = {r.value} (basis: {str(r.basis).strip()[:80] or 'none'})" for r in raw_results
+                        if not SUPPORTED_BASIS.search(str(r.basis or "")) and not _engine_calculated(str(r.basis or ""))]
+    return grade

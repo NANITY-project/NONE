@@ -59,14 +59,29 @@ class Comparison:
         """No disagreement found: every paired row agrees and no result is on one side only."""
         return not self.diffs and self.unmatched_results == 0
 
-    def render(self) -> str:
+    def items(self) -> list[dict]:
+        """Everything that needs a verdict, numbered from 1 in a fixed order: value differences, then rows on one side only.
+        {id, quantity, text}. The repair must answer every id; `render(numbered=True)` prints the same ids."""
+        out = [{"id": 0, "quantity": d.quantity, "text": d.line()} for d in self.diffs]
+        for side, rows in (("engine only", self.only_engine), ("RAW only", self.only_raw)):
+            for table, r in rows:
+                out.append({"id": 0, "quantity": r.quantity,
+                            "text": f"[{table}] {side}: {r.quantity} = {r.value} {r.unit}".rstrip()})
+        for n, it in enumerate(out, 1):
+            it["id"] = n
+        return out
+
+    def render(self, numbered: bool = False) -> str:
         head = (f"Compared by code. Tolerance: inputs {self.rtol_inputs:g} relative, results "
                 f"{self.rtol_results:g} relative, after unit conversion. {self.matched} rows paired.")
         lines = [head]
-        lines += [d.line() for d in self.diffs]
-        for side, rows in (("engine only", self.only_engine), ("RAW only", self.only_raw)):
-            for table, r in rows:
-                lines.append(f"[{table}] {side}: {r.quantity} = {r.value} {r.unit}".rstrip())
+        if numbered:
+            lines += [f"#{it['id']} {it['text']}" for it in self.items()]
+        else:
+            lines += [d.line() for d in self.diffs]
+            for side, rows in (("engine only", self.only_engine), ("RAW only", self.only_raw)):
+                for table, r in rows:
+                    lines.append(f"[{table}] {side}: {r.quantity} = {r.value} {r.unit}".rstrip())
         if len(lines) == 1:
             lines.append("No differences found.")
         return "\n".join(lines)

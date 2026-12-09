@@ -19,6 +19,7 @@ from typing import Any
 
 from .engines.tools import ENGINE_TOOL_NAMES, EngineTools
 from .params import ParamStore
+from .tools import arg_error
 
 REMOTE_PARAMS = "/tmp/ple_params.json"
 MAX_RESULT_CHARS = 20_000
@@ -249,11 +250,27 @@ class RemoteToolbox:
         except self.remote.fatal:
             raise
         except TypeError as e:
-            return f"ERROR: bad arguments for {name}: {e}"
+            return arg_error(name, self.specs(), args, e)
         except Exception as e:  # tool errors go back to the model, they never crash the run
             return f"ERROR: {type(e).__name__}: {e}"
 
     # ------------------------------------------------------------------ tools
+    def _closest_files(self, path: str, n: int = 5) -> list[str]:
+        """Real file paths whose names resemble `path` (a misspelling such as 'Federatd' for 'Federated'). Best effort."""
+        import difflib
+        try:
+            _, out, _ = self.remote.exec(f"find {shlex.quote(self.remote.workdir)} -maxdepth 4 -type f 2>/dev/null | head -3000", 30)
+        except self.remote.fatal:
+            raise
+        except Exception:
+            return []
+        files = [l.strip() for l in out.splitlines() if l.strip()]
+        by_name: dict[str, list[str]] = {}
+        for f in files:
+            by_name.setdefault(Path(f).name.lower(), []).append(f)
+        want = Path(path).name.lower()
+        close = difflib.get_close_matches(want, list(by_name), n=n, cutoff=0.6)
+        return [f for name in close for f in by_name[name]][:n]
     def _bash(self, command: str, timeout_sec: int = 120) -> str:
         timeout = max(1, min(int(timeout_sec or 120), 600))
         code, out, timed_out = self.remote.exec(f"export PLE_PARAMS={REMOTE_PARAMS}; {command}", timeout)
@@ -261,7 +278,15 @@ class RemoteToolbox:
         return clip(f"exit code {code}{' (timed out)' if timed_out else ''}\n{out}") + tail
 
     def _read(self, path: str, start: int | None = None, end: int | None = None) -> str:
-        raw = self.remote.read(path)
+        try:
+            raw = self.remote.read(path)
+        except self.remote.fatal:
+            raise
+        except Exception as e:
+            near = self._closest_files(path)
+            if not near:
+                raise
+            return f"ERROR: {type(e).__name__}: {e}\nNo such file. Files with a similar name: " + ", ".join(near)
         try:
             text = raw.decode("utf-8")
         except UnicodeDecodeError:

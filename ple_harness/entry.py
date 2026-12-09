@@ -28,11 +28,11 @@ from pathlib import Path
 from .compare import Comparison, compare_tables
 from .config import Config
 from .critic import Critic, excerpt_around
-from .division import (DivisionResult, Repair, Tally, budgeted, repair_message, run_checklist, run_division,
-                       run_repair)
+from .division import (DivisionResult, Repair, Tally, budgeted, complete_decisions, repair_message, run_checklist,
+                       run_division, run_repair)
 from .failures import render as render_failures
 from .failures import retrieve
-from .grade import SideGrade, empty_root, grade_side, unverified_quantities, write_verifiers
+from .grade import SideGrade, empty_root, grade_side, mark_unsupported, unverified_quantities, write_verifiers
 from .instructions import ENGINE_STEP_SYSTEM, RAW_STEP_SYSTEM
 from .llm import LLMClient, LLMError
 from .plan import Plan, run_planner, single_step_plan
@@ -118,6 +118,79 @@ def plan_with_retries(client: LLMClient, tools, instruction: str, effort: str, *
     return None
 
 
+def list_input_names(remote: Remote, limit: int = 400) -> set[str]:
+    """Lower-case names of the files that already exist in the task container's working folder: inputs, never deliverables.
+    Best effort; an empty set only makes the critic's naming check a little less informed."""
+    try:
+        _, out, _ = remote.exec(f"find {shlex.quote(remote.workdir)} -maxdepth 3 -type f 2>/dev/null | head -{int(limit)}", 30)
+    except remote.fatal:
+        raise
+    except Exception:
+        return set()
+    return {Path(line.strip()).name.lower() for line in out.splitlines() if line.strip()}
+
+
+PROBE_MODULES = ("numpy", "scipy", "pandas", "openpyxl", "xlsxwriter", "ezdxf", "reportlab", "pdfplumber", "pypdf", "PyPDF2", "fitz",
+                 "matplotlib", "shapely", "sympy", "docx", "pptx", "ifcopenshell", "trimesh", "plyfile", "open3d", "lxml", "yaml",
+                 "PIL", "cv2", "networkx", "sklearn")
+
+
+def probe_modules(remote: Remote, names=PROBE_MODULES) -> str:
+    """One line for the environment note: which common Python modules the task container has and which it lacks, so the
+    model stops importing what is not there (pandas, pypdf, ifcopenshell ...). Task-agnostic; '' when it cannot be probed."""
+    code = ("import importlib.util as u; n=%r; "
+            "print('HAVE ' + ' '.join(x for x in n if u.find_spec(x))); print('LACK ' + ' '.join(x for x in n if not u.find_spec(x)))" % (list(names),))
+    try:
+        rc, out, _ = remote.exec(f"python3 -c {shlex.quote(code)} 2>/dev/null", 30)
+    except remote.fatal:
+        raise
+    except Exception:
+        return ""
+    have = lack = None
+    for line in out.splitlines():
+        if line.startswith("HAVE "):
+            have = line[5:].split()
+        elif line.startswith("LACK "):
+            lack = line[5:].split()
+    if rc != 0 or have is None or lack is None:
+        return ""
+    return ("Python modules in this container (checked): installed: " + (", ".join(have) or "none")
+            + "; NOT installed: " + (", ".join(lack) or "none")
+            + ". Do not import a module from the second list; use one from the first, or the standard library.")
+
+
+HELPERS_PATH = "/tmp/ple_helpers.py"
+HELPERS_NOTE = ("Helper module (already in the container; import it, do not rewrite it): "
+                "import sys; sys.path.insert(0, '/tmp'); import ple_helpers as h. "
+                "READERS: h.ifc_summary(path) (walls in world coordinates, storeys, doors, unit; no ifcopenshell needed), "
+                "h.ply_summary(path) (point-cloud extents and heights), h.dxf_summary(path) (layers, extents, texts), "
+                "h.compare_extents(ifc=..., dxf=..., scan=...) (do the sources agree?). "
+                "BUILDERS: h.write_xlsx, h.write_dxf, h.write_pdf, h.pack_zip(path, files, exact=[...]). "
+                "Measure the real files with the readers; never guess a dimension from raw text.")
+
+
+def push_helpers(remote: Remote) -> str:
+    """Copy ple_helpers.py into the task container; the note for the environment text, or '' if it could not be copied."""
+    try:
+        remote.write(HELPERS_PATH, (Path(__file__).parent / "ple_helpers.py").read_text(encoding="utf-8"))
+    except remote.fatal:
+        raise
+    except Exception:
+        return ""
+    return HELPERS_NOTE
+
+
+def debug_dump(log, title: str, text: str, chunk: int = 15000) -> None:
+    """DEBUG_TRACE=1: the comparison, verdicts and mismatches go to the evaluator log (the kit keeps it under agent/serve.log).
+    The state folder is a temp dir inside the container and is gone when it stops; the deliverables folder must hold exactly
+    the required files, so nothing is written there."""
+    if os.environ.get("DEBUG_TRACE") != "1" or not text.strip():
+        return
+    parts = [text[i:i + chunk] for i in range(0, len(text), chunk)] or [""]
+    for n, part in enumerate(parts, 1):
+        log(f"[DEBUG {title} {n}/{len(parts)}]\n{part}")
+
+
 # ------------------------------------------------------------------ input differences: excerpts and the mismatch log
 def input_diff_excerpts(cmp: Comparison | None, read, limit: int = 8) -> str:
     """For each input that differs, the text around each side's citation, so deciding who is right is a check of two excerpts."""
@@ -147,6 +220,7 @@ def log_input_mismatches(cmp: Comparison | None, state: Path, log=lambda m: None
              for side, group in (("engine", cmp.only_engine), ("raw", cmp.only_raw)) for table, r in group if table == "input"]
     if not rows:
         return
+    debug_dump(log, "input_mismatches", "\n".join(json.dumps(r, default=str) for r in rows))
     try:
         state.mkdir(parents=True, exist_ok=True)
         with open(state / "input_mismatches.jsonl", "a", encoding="utf-8") as f:
@@ -187,6 +261,8 @@ class Outcome:
     repaired: bool = False
     restored: bool = False
     decisions: list[dict] = field(default_factory=list)
+    unjudged: list[str] = field(default_factory=list)      # differences that still have no verdict after the last repair
+    rounds: int = 0                                        # repair rounds that ran
     open_issues: list[str] = field(default_factory=list)
     unverified: list[str] = field(default_factory=list)
     repair_error: str = ""
@@ -217,8 +293,12 @@ def compose_final(summary: str, deliverables: list[str], o: Outcome) -> str:
             n = len(c.diffs) + sum(1 for _ in c.only_engine + c.only_raw)
             if o.repaired:
                 tally = {w: sum(1 for d in o.decisions if d.get("wrong_side") == w) for w in ("raw", "engine", "neither", "unclear")}
-                notes.append(f"Cross-check found {n} differences; RAW repaired once and judged: RAW wrong {tally['raw']}, "
-                             f"engine wrong {tally['engine']}, neither {tally['neither']}, unclear {tally['unclear']}.")
+                rounds = f" in {o.rounds} rounds" if o.rounds > 1 else " once"
+                notes.append(f"Cross-check found {n} differences; RAW repaired{rounds} and judged {len(o.decisions)}: RAW wrong "
+                             f"{tally['raw']}, engine wrong {tally['engine']}, neither {tally['neither']}, unclear {tally['unclear']}.")
+                if o.unjudged:
+                    notes.append(f"{len(o.unjudged)} differences have NO verdict: " + " | ".join(t[:120] for t in o.unjudged[:6])
+                                 + (f" and {len(o.unjudged) - 6} more" if len(o.unjudged) > 6 else "") + ".")
                 if o.restored:
                     notes.append("The repair made the deliverables worse, so the files from before the repair were restored.")
                 if o.after is not None and not o.after.agree:
@@ -253,6 +333,12 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
     engine_tools = RemoteToolbox(remote, None, read_only=True)                # engines on, nothing written
     raw_tools = RemoteToolbox(remote, None, engines=False)                    # writes files, has no calculators
     env_note = f"ENVIRONMENT\nbash starts in {remote.workdir}."
+    modules = probe_modules(remote)
+    if modules:
+        env_note += "\n" + modules
+    helpers = push_helpers(remote)
+    if helpers:
+        env_note += "\n" + helpers
 
     def usable_left() -> float | None:
         left = remote.time_left()
@@ -272,8 +358,10 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
     files, _dirs = split_deliverables(remote, deliverables)
     rels = [Mirror.local_rel(d) for d in files]
     brief = plan.brief() if out.plan_ok and mode != "alone" else ""
-    steps = plan.steps
+    steps = plan.work_steps()          # each step with the register items assigned to it
+    debug_dump(log, "plan register", "\n".join(i.text() for i in plan.register))
     mirror = Mirror(remote, root)
+    input_names = list_input_names(remote) - {Path(r).name.lower() for r in rels}   # before RAW writes anything
 
     # ---- engine division (first; RAW never sees its work while solving)
     items, scripts = [], {}
@@ -305,7 +393,7 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
     mirror.pull(files)
 
     # ---- compare, grade, repair
-    critic = Critic(root, instruction, rels)
+    critic = Critic(root, instruction, rels, inputs=input_names)
     raw_grade: SideGrade | None = None
     if mode == "full":
         usable_engine = out.engine is not None and out.engine.usable
@@ -317,14 +405,27 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
         engine_grade = (grade_side("engine", items=items, scripts=scripts, inputs=out.engine.inputs,
                                    results=out.engine.results, root=empty_root(), state=state,
                                    timeout=cfg.verifier_timeout, read_source=remote.read) if usable_engine else None)
-        raw_blocking = raw_grade.blocking()
-        needs_repair = bool(raw_blocking) or (out.comparison is not None and not out.comparison.agree)
-        left = usable_left()
-        if needs_repair and out.raw.stop == "done" and (left is None or left > STOP_MARGIN_SEC + 120):
-            raw_grade = _repair(remote, client, raw_tools, cfg, instruction, brief, deliverables, files, rels, mirror,
-                                root, state, out, items, scripts, raw_grade, engine_grade, tally, trace, log, usable_left) or raw_grade
-        elif needs_repair:
-            out.repair_error = "not enough time left" if out.raw.stop == "done" else f"RAW stopped early ({out.raw.stop})"
+        mark_unsupported(raw_grade, out.raw.results, out.engine.results if out.engine else [], out.comparison)
+        debug_dump(log, "comparison (before repair)", out.comparison.render(numbered=True) if out.comparison else "")
+        rounds = max(1, int(os.environ.get("PLE_REPAIR_ROUNDS", "2")))     # a second round only while it still makes progress
+        cur_cmp, prev_open = out.comparison, None
+        for rnd in range(1, rounds + 1):
+            blocking = raw_grade.blocking()
+            n_open = len(blocking) + (len(cur_cmp.items()) if cur_cmp is not None else 0) + (len(out.unjudged) if rnd > 1 else 0)
+            if n_open == 0 or (prev_open is not None and n_open >= prev_open):
+                break                                                   # nothing left, or the last round did not help
+            left = usable_left()
+            if out.raw.stop != "done" or not (left is None or left > STOP_MARGIN_SEC + 120):
+                if rnd == 1:
+                    out.repair_error = "not enough time left" if out.raw.stop == "done" else f"RAW stopped early ({out.raw.stop})"
+                break
+            prev_open = n_open
+            new_grade = _repair(remote, client, raw_tools, cfg, instruction, brief, deliverables, files, rels, mirror,
+                                root, state, out, items, scripts, raw_grade, engine_grade, tally, trace, log, usable_left,
+                                cmp=cur_cmp, round_no=rnd, input_names=input_names)
+            if new_grade is None:
+                break
+            raw_grade, cur_cmp = new_grade, out.after
 
     # ---- final deterministic review of what is delivered
     mirror.pull(files)
@@ -340,17 +441,18 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
 
 def _repair(remote, client, tools, cfg, instruction, brief, deliverables, files, rels, mirror, root, state, out: Outcome,
             items, scripts, raw_grade: SideGrade, engine_grade: SideGrade | None, tally: Tally, trace, log,
-            usable_left) -> SideGrade | None:
-    """RAW sees the engine's answer and the grading of both, then repairs once. Files from before it are kept in case it
+            usable_left, cmp: Comparison | None = None, round_no: int = 1,
+            input_names: set[str] | None = None) -> SideGrade | None:
+    """RAW sees the engine's answer and the grading of both, then repairs (one round; the caller bounds the rounds). Files from before it are kept in case it
     makes things worse. Returns RAW's grade after the repair (None when nothing changed), so the final message is not stale."""
     eng = out.engine if out.engine is not None and out.engine.usable else None
-    cmp_text = out.comparison.render() if out.comparison else "The engine division produced no usable answer: nothing to compare."
+    cmp_text = cmp.render(numbered=True) if cmp else "The engine division produced no usable answer: nothing to compare."
     grading = "\n".join(g.render() for g in (engine_grade, raw_grade) if g is not None)
     user = repair_message(instruction, brief, deliverables, out.raw.inputs, out.raw.results,
                           eng.inputs if eng else [], eng.results if eng else [], cmp_text, grading,
-                          input_diff_excerpts(out.comparison, remote.read))
+                          input_diff_excerpts(cmp, remote.read))
     before = len(raw_grade.blocking())
-    snapshot(root, rels, state / "pre_repair")
+    snapshot(root, rels, state / f"pre_repair{round_no}")
     try:
         rep: Repair = run_repair(client, tools, user, cfg.effort_for("design"), tally=tally,
                                  time_left=budgeted(usable_left, 1.0), trace=trace)
@@ -360,17 +462,26 @@ def _repair(remote, client, tools, cfg, instruction, brief, deliverables, files,
         mirror.pull(files)
         return None
     mirror.pull(files)
-    out.repaired, out.decisions = True, rep.decisions
+    out.repaired, out.rounds = True, round_no
+    items_now = cmp.items() if cmp is not None else []
+    decisions, unjudged = complete_decisions(client, items_now, rep.decisions, user, cfg.effort_for("extract"), tally, log)
+    seen = {d.get("quantity") for d in decisions}
+    out.decisions = [d for d in out.decisions if d.get("quantity") not in seen] + decisions   # a later round overrides an earlier one
+    out.unjudged = [it["text"] for it in unjudged]
+    debug_dump(log, f"repair round {round_no}", "decisions:\n" + "\n".join(json.dumps(d, default=str) for d in decisions)
+               + "\nunjudged:\n" + "\n".join(out.unjudged))
     # the repaired answer is judged by the same code, verifiers included; if it is worse, the earlier files come back
     rin, rres = rep.inputs or out.raw.inputs, rep.results or out.raw.results
     after = grade_side("raw", items=items, scripts=scripts, inputs=rin, results=rres, root=root, state=state,
-                       timeout=cfg.verifier_timeout, read_source=remote.read, critic=Critic(root, instruction, rels))
+                       timeout=cfg.verifier_timeout, read_source=remote.read,
+                       critic=Critic(root, instruction, rels, inputs=input_names))
     if len(after.blocking()) > before:
-        restore(root, rels, state / "pre_repair")
+        restore(root, rels, state / f"pre_repair{round_no}")
         mirror.push(files)
         out.restored = True
         return None
     out.raw.inputs, out.raw.results = rin, rres
     if eng is not None:
         out.after = compare_tables(eng.inputs, eng.results, out.raw.inputs, out.raw.results)
+    mark_unsupported(after, out.raw.results, eng.results if eng else [], out.after)
     return after

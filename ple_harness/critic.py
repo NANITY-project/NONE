@@ -214,8 +214,12 @@ def _inspect_dxf(path: Path, name: str) -> FileReport:
     xs: list[float] = []
     ys: list[float] = []
     etype = ""
+    comments: list[str] = []
     for i in range(0, len(lines) - 1, 2):
         code, val = lines[i].strip(), lines[i + 1].strip()
+        if code == "999" and len(comments) < 20:          # a DXF comment: models leave "placeholder DXF" notes here
+            comments.append(val)
+            continue
         if code == "0" and val == "SECTION":
             expect_name = True
             continue
@@ -255,7 +259,12 @@ def _inspect_dxf(path: Path, name: str) -> FileReport:
     bbox = f"x {min(xs):.1f}..{max(xs):.1f}, y {min(ys):.1f}..{max(ys):.1f}" if xs and ys else "n/a"
     r.summary = (f"[dxf entities={n} types={dict(counts)} layers={dict(layers)} units(INSUNITS)={units} extents={bbox}]\n"
                  f"text: {texts}")
-    r.issues += _text_defects(name, " ".join(texts), "dxf")
+    r.issues += _text_defects(name, " ".join(texts + comments), "dxf")
+    from .stubs import SELF_ADMIT
+    hit = SELF_ADMIT.search(" ".join(texts + comments))
+    if hit:
+        r.issues.append(Issue("major", "completeness", name, "the drawing says it is not the real thing", hit.group(0),
+                              "draw the real geometry from the source files"))
     return r
 
 
@@ -377,36 +386,82 @@ def _inspect_zip(path: Path, name: str, depth: int) -> FileReport:
 
 # ------------------------------------------------------------------ task-text hints
 DELIVERY_SENTENCE = re.compile(r"\b(exactly|deliverable\w*|submission|submit\w*|must contain)\b", re.I)
+LIST_LINE = re.compile(r"^\s*(?:[-*\u2022+]|\d+[.)]|[a-zA-Z][.)])\s+\S")
+# a file named as something to READ ("see task.md", "inputs in data.xlsx") is an input, not a deliverable
+READ_CONTEXT = re.compile(r"\b(?:see|read|reads|open|from|per|using|inputs?|provided|given|attached|refer(?:ence[sd]?)?|according to)\b[^.\n:]{0,40}$",
+                          re.I)
+
+
+def _names_in(text: str, *, skip_inputs: bool = True) -> set[str]:
+    out = set()
+    for m in FILENAME.finditer(text):
+        if skip_inputs and READ_CONTEXT.search(text[:m.start()][-60:]):
+            continue
+        out.add(m.group(0).lower())
+    return out
+
+
+def named_deliverables_ex(spec: str, inputs: set[str] | None = None) -> tuple[set[str], bool, bool]:
+    """(names, says 'exactly', names came from a bullet or numbered list).
+
+    A delivery sentence ('... exactly these files:') also claims the list lines that follow it, with blank lines
+    allowed in between; the list ends at the first line that is not a list item. Names that sit after 'see', 'read',
+    'from' ... and names of files that already exist as inputs are not deliverables."""
+    inputs = {i.lower() for i in (inputs or set())}
+    names: set[str] = set()
+    exact = structured = False
+    in_block = pending_exact = False
+    for line in spec.splitlines():
+        if not line.strip():
+            continue                                   # blank lines do not end a list
+        if in_block and LIST_LINE.match(line):
+            found = _names_in(line, skip_inputs=False) - inputs
+            if found:
+                names |= found
+                structured = True
+                exact = exact or pending_exact         # "contains exactly the following:" then the names on the list lines
+            continue
+        in_block = pending_exact = False
+        for sent in re.split(r"(?<=[.!?])\s+", line):
+            if DELIVERY_SENTENCE.search(sent):
+                says_exact = bool(re.search(r"\bexactly\b", sent, re.I))
+                found = _names_in(sent) - inputs
+                if found:
+                    names |= found
+                    exact = exact or says_exact
+                in_block, pending_exact = True, says_exact or pending_exact    # the list lines below belong to this sentence
+            elif sent.strip():
+                in_block = pending_exact = False
+    return names, exact, structured
 
 
 def named_deliverables(spec: str) -> tuple[set[str], bool]:
     """File names in sentences about what to deliver, and whether such a sentence says 'exactly'."""
-    names: set[str] = set()
-    exact = False
-    for sent in re.split(r"(?<=[.!?\n])\s+", spec):
-        if DELIVERY_SENTENCE.search(sent):
-            found = {m.group(0).lower() for m in FILENAME.finditer(sent)}
-            if found:
-                names |= found
-                exact = exact or bool(re.search(r"\bexactly\b", sent, re.I))
+    names, exact, _ = named_deliverables_ex(spec)
     return names, exact
 
 
-def naming_issues(spec: str, produced: set[str]) -> list[Issue]:
-    """Only when the task says 'exactly': compare the named files with what the archive holds (heuristic)."""
-    wanted, exact = named_deliverables(spec)
+def naming_issues(spec: str, produced: set[str], inputs: set[str] | None = None) -> list[Issue]:
+    """Only when the task says 'exactly': compare the named files with what the archive holds.
+
+    These are heuristics over free text, so they never say 'remove': a wrong guess must not delete a correct file.
+    A missing file is a major finding only when the names came from an explicit list; an extra file is only minor."""
+    wanted, exact, structured = named_deliverables_ex(spec, inputs)
     if not (wanted and exact and produced):
         return []
     produced = {p.lower() for p in produced}
     issues = []
     missing = sorted(w for w in wanted if w not in produced and not w.startswith("submission"))
     if missing:
-        issues.append(Issue("major", "completeness", "deliverable", "the task names files that are not in the delivered archive (heuristic)",
-                            ", ".join(missing), "check the task text and add or rename the files"))
+        issues.append(Issue("major" if structured else "minor", "completeness", "deliverable",
+                            "the task seems to name files that are not in the delivered archive (heuristic)",
+                            ", ".join(missing), "re-read the task text; add or rename a file only if the task really asks for it",
+                            source="heuristic"))
     extra = sorted(p for p in produced if p not in wanted)
     if extra:
-        issues.append(Issue("major", "format", "deliverable", "the task says 'exactly' but other files are present (heuristic)",
-                            ", ".join(extra), "remove files the task does not list"))
+        issues.append(Issue("minor", "format", "deliverable", "the task says 'exactly'; these files are not in the names I found (heuristic)",
+                            ", ".join(extra), "check the task text before changing anything; never delete a file only because of this note",
+                            source="heuristic"))
     return issues
 
 
@@ -557,8 +612,9 @@ class Critic:
     """Deterministic review of the deliverables. `review()` returns every finding; `blocking()` the ones that matter."""
 
     def __init__(self, workdir: str | Path, spec_text: str, deliverables: list[str],
-                 final_message: Callable[[], str] | None = None):
+                 final_message: Callable[[], str] | None = None, inputs: set[str] | None = None):
         self.workdir, self.spec, self.deliverables = Path(workdir), spec_text, list(deliverables)
+        self.inputs = {i.lower() for i in (inputs or set())}      # names of files the task provides (never deliverables)
         self.final_message = final_message          # None: no final message to judge (the harness writes its own)
 
     def inspect(self) -> list[FileReport]:
@@ -599,12 +655,42 @@ class Critic:
                     out.append(Issue("major", "completeness", rel, f))
         return out
 
+    REPORT_EXT = {"pdf", "md", "docx", "txt"}
+
+    def _thin_issues(self) -> list[Issue]:
+        """A report far shorter than the task's own description of it is probably a stub. Heuristic: the bar is a tenth of
+        the task text, at most 4000 characters, and only for a task text of 3000+ characters: a short task never demands a
+        long report."""
+        if len(self.spec) < 3000:
+            return []
+        bar = min(int(len(self.spec) * 0.1), 4000)
+        out = []
+        for rel in self.deliverables:
+            p = self.workdir / rel
+            ext = p.suffix.lower().lstrip(".")
+            if ext not in self.REPORT_EXT or not p.is_file():
+                continue
+            if ext == "pdf" and not re.search(r"calc|report|basis|memo|narrative|summary|analysis|statement|notes?|spec|brief", p.stem, re.I):
+                continue                                  # a drawing sheet saved as PDF has little text and is fine
+            try:
+                text = file_text(p)
+            except Exception:
+                continue
+            if text is None:                              # not readable here: do not judge
+                continue
+            n = len(re.sub(r"\s+", " ", text).strip())
+            if n < bar:
+                out.append(Issue("major", "completeness", rel, f"the document is thin: {n} characters of text against about {bar} expected "
+                                 "from the size of the task text (heuristic)", "", "cover every part of the task that asks for this "
+                                 "document with real content; do not pad", source="heuristic"))
+        return out
+
     def review(self) -> list[Issue]:
         try:
             reports = self.inspect()
             issues = [i for r in reports for i in r.issues]
             produced = self.produced_names(reports)
-            issues += naming_issues(self.spec, produced) + self._final_message_issues(produced) + self._stub_issues()
+            issues += naming_issues(self.spec, produced, self.inputs) + self._final_message_issues(produced) + self._stub_issues() + self._thin_issues()
         except Exception as e:                            # a reviewer bug must never crash or block the run
             return [Issue("minor", "format", "critic", f"the review itself failed: {e!r}"[:200])]
         return issues

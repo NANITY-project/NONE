@@ -81,6 +81,35 @@ GENERAL: list[Failure] = [
             "Check the sign convention (tension, moment, elevation, depth) and the datum before combining numbers from different "
             "files. A sign slip is invisible in a magnitude check.",
             ("sign", "elevation", "depth", "datum", "tension", "compression", "moment", "invert", "slope", "level", "settlement")),
+    Failure("G-imports", "Libraries that are not installed",
+            "Importing pandas, pypdf, ifcopenshell or any module the container lacks wastes steps and tempts a fallback that "
+            "guesses. Use only the modules the environment note lists as installed, or the standard library; do not pip install.",
+            ("import", "library", "module", "python", "script", "pandas", "pypdf", "ifcopenshell", "install", "read", "parse")),
+    Failure("G-placeholder", "Placeholder or thin deliverable",
+            "A file that says placeholder, dummy, sample, approximated or TODO, or that is a few lines long beside a task that "
+            "describes a full package, scores as missing. Write the real content. If something cannot be computed, say so in the "
+            "document and give the best supported value with its basis, never a stand-in.",
+            ("placeholder", "dummy", "stub", "todo", "calculations", "report", "basis", "memo", "deliverable", "write", "document",
+             "package", "complete")),
+    Failure("G-guessed", "Dimensions guessed instead of measured",
+            "Never take a size from a quick look at raw text (counting lines, reading the first coordinates). Measure it from the "
+            "files with a reader, then check two sources against each other (model, drawing, scan). When the task says the "
+            "as-built condition differs from the drawings, the as-built source governs and the difference is itself a finding.",
+            ("geometry", "footprint", "dimension", "dimensions", "extent", "extents", "as-built", "ifc", "model", "scan", "point",
+             "cloud", "drawing", "height", "parapet", "pier", "piers", "wall", "walls", "door")),
+    Failure("G-asserted", "Result stated without computing it",
+            "Every result carries a basis: the calculation you ran or the place you read it. A statement such as 'all rows are "
+            "valid' or 'precision 1.0' with nothing behind it is a claim, not a result: compute it (count the rows you checked) or "
+            "leave it out.",
+            ("result", "results", "check", "verify", "register", "valid", "precision", "pass", "summary", "agree", "agreement")),
+    Failure("G-paths", "Retyped or misspelled file names",
+            "Copy a path from the output of ls or find instead of typing it again. A one-letter slip reads as a missing file and "
+            "can lead to inventing the content.",
+            ("file", "files", "path", "read", "open", "input", "load", "model", "folder", "directory")),
+    Failure("G-archive", "Archive layout and exact file list",
+            "Build the archive with the packer or zipfile using base names at the root, then list it and compare it with the task's "
+            "list: no extra files, no folder level, none missing, names spelled exactly. A scratch file left in the folder ships.",
+            ("zip", "archive", "submission", "package", "exactly", "files", "deliverable", "deliverables", "pack")),
 ]
 
 CAD: list[Failure] = [
@@ -122,6 +151,11 @@ CAD: list[Failure] = [
             "A bounding-box clash test flags parts that only share an empty corner. Use it to screen, then confirm with real geometry "
             "or say that the result is a bounding-box result.",
             ("bounding", "box", "clash", "interference", "collision", "overlap", "fit", "assembly", "model", "mesh")),
+    Failure("C-ezdxf", "ezdxf calls that do not exist",
+            "In ezdxf, add_text takes the string and height, not insert=; place a text afterwards with text.set_placement((x, y)); "
+            "Text has no set_pos. Declare a layer with doc.layers.add(name, color=...) before using it, set doc.units, and reopen "
+            "the saved file to count the entities. The helper write_dxf does all of this.",
+            ("ezdxf", "dxf", "text", "layer", "layers", "drawing", "annotation", "label", "layout", "cad", "draw", "units")),
 ]
 
 FAILURE_DBS: dict[str, list[Failure]] = {"general": GENERAL, "cad": CAD}
