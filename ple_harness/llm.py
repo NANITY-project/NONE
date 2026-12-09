@@ -15,6 +15,7 @@ names are not verified: see Config.base_url / base_url_env / api_key_env.
 from __future__ import annotations
 
 import copy
+import http.client
 import json
 import os
 import random
@@ -68,6 +69,7 @@ DEFAULT_BASE = {
 RETRY_STATUS = {408, 429, 500, 502, 503, 504, 529}
 OVERLOAD_STATUS = {500, 502, 503, 504, 529}   # server-side trouble: back off far longer than for a 429
 MAX_RETRY_AFTER = 900.0
+SKIP_SIGNATURE = "skip_thought_signature_validator"   # Google's placeholder for calls it did not sign
 
 
 def _coalesce(messages: list[dict]) -> list[dict]:
@@ -103,6 +105,7 @@ class LLMClient:
         self._sleep = sleep or time.sleep
         self.on_usage = on_usage     # called as on_usage(model, tokens_in, tokens_out, tokens_cached)
         self.anthropic_cache = anthropic_cache
+        self._signer: dict[str, str] = {}   # thought signature -> model that produced it
 
     # ------------------------------------------------------------------ construction
     @classmethod
@@ -115,8 +118,13 @@ class LLMClient:
             key = os.environ.get("GOOGLE_API_KEY", "")
         if not key:
             raise LLMError(f"no API key: set ${env_key} (or api_key_env in the config)")
-        return cls(cfg.provider, cfg.model, base, key, cfg.price_in_per_m, cfg.price_out_per_m,
-                   cfg.effort_extra, cfg.body_extra, cfg.max_output_tokens, cfg.request_timeout)
+        args = (cfg.provider, cfg.model, base, key, cfg.price_in_per_m, cfg.price_out_per_m,
+                cfg.effort_extra, cfg.body_extra, cfg.max_output_tokens, cfg.request_timeout)
+        fallbacks = [m.strip() for m in os.environ.get("DEBUG_FALLBACK_MODELS", "").split(",") if m.strip()]
+        if fallbacks:                                   # debugging only, never set for a submission
+            from .failover import FailoverClient
+            return FailoverClient(*args, fallbacks=fallbacks)
+        return cls(*args)
 
     def cost(self, r: LLMResponse) -> float:
         return r.tokens_in * self.price_in / 1e6 + r.tokens_out * self.price_out / 1e6
@@ -157,7 +165,8 @@ class LLMClient:
                     retry_after = min(float(e.headers.get("Retry-After")), MAX_RETRY_AFTER)
                 except (TypeError, ValueError):
                     pass
-            except (urllib.error.URLError, TimeoutError, ConnectionError, json.JSONDecodeError) as e:
+            except (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError,
+                    json.JSONDecodeError) as e:
                 last = repr(e)
             if attempt >= len(waits):
                 raise LLMError(f"request failed after {attempt + 1} attempts: {last}", transient=True)
@@ -174,9 +183,17 @@ class LLMClient:
             if m["role"] == "assistant":
                 d: dict = {"role": "assistant", "content": m.get("content") or None}
                 if m.get("tool_calls"):
-                    d["tool_calls"] = [{"id": c["id"], "type": "function",
-                                        "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
-                                       for c in m["tool_calls"]]
+                    d["tool_calls"] = []
+                    for i, c in enumerate(m["tool_calls"]):
+                        tc = {"id": c["id"], "type": "function",
+                              "function": {"name": c["name"], "arguments": json.dumps(c["args"])}}
+                        ex = c.get("extra") or {}
+                        sig = str(ex.get("extra_content"))
+                        if ex.get("extra_content") and self._signer.get(sig, self.model) == self.model:
+                            tc["extra_content"] = ex["extra_content"]
+                        elif i == 0 and "gemini" in self.model:   # unsigned, or signed by another model
+                            tc["extra_content"] = {"google": {"thought_signature": SKIP_SIGNATURE}}
+                        d["tool_calls"].append(tc)
                 msgs.append(d)
             elif m["role"] == "tool":
                 msgs.append({"role": "tool", "tool_call_id": m["tool_call_id"], "content": m["content"]})
@@ -200,7 +217,10 @@ class LLMClient:
                     args = json.loads(c["function"]["arguments"] or "{}")
                 except json.JSONDecodeError:
                     args = {"_raw": c["function"]["arguments"]}
-                calls.append(ToolCall(c["id"], c["function"]["name"], args))
+                extra_ = {"extra_content": c["extra_content"]} if c.get("extra_content") else {}
+                if extra_:
+                    self._signer[str(c["extra_content"])] = self.model
+                calls.append(ToolCall(c["id"], c["function"]["name"], args, extra_))
             u = d.get("usage") or {}
             cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", 0) or 0
             return LLMResponse(text=msg.get("content") or "", tool_calls=calls,
@@ -295,14 +315,20 @@ class LLMClient:
 
         for m in messages:
             if m["role"] == "assistant":
-                if m.get("native"):
+                calls_ = m.get("tool_calls") or []
+                sig = (calls_[0].get("extra") or {}).get("thoughtSignature") if calls_ else None
+                switched = bool(calls_) and (self._signer.get(sig, self.model) != self.model if sig
+                                             else "gemini" in self.model)
+                if m.get("native") and not switched:
                     parts = copy.deepcopy(m["native"])
                 else:
                     parts = [{"text": m["content"]}] if m.get("content") else []
-                    for c in m.get("tool_calls", []):
+                    for i, c in enumerate(m.get("tool_calls", [])):
                         p: dict = {"functionCall": {"name": c["name"], "args": c["args"]}}
-                        if c.get("extra", {}).get("thoughtSignature"):
+                        if c.get("extra", {}).get("thoughtSignature") and not switched:
                             p["thoughtSignature"] = c["extra"]["thoughtSignature"]
+                        elif i == 0 and switched:
+                            p["thoughtSignature"] = SKIP_SIGNATURE
                         parts.append(p)
                 push("model", parts or [{"text": "(no output)"}])
             elif m["role"] == "tool":
@@ -328,6 +354,8 @@ class LLMClient:
                 if "functionCall" in p:
                     fc = p["functionCall"]
                     extra_ = {"thoughtSignature": p["thoughtSignature"]} if p.get("thoughtSignature") else {}
+                    if extra_:
+                        self._signer[p["thoughtSignature"]] = self.model
                     calls.append(ToolCall(f"call_{int(time.time() * 1000)}_{i}", fc["name"],
                                           fc.get("args") or {}, extra_))
                 elif "text" in p and not p.get("thought"):
