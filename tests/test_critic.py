@@ -137,3 +137,17 @@ def test_cited_values_are_checked_against_the_cited_file(tmp_path):
     assert not any("design wind speed" in i.problem for i in issues)
     assert ("minor", "/task/data.bin") in by and ("minor", "/task/missing.md") in by
     assert not any("uncited" in i.problem for i in issues)
+
+
+def test_uncached_formulas_are_only_minor_when_the_task_demands_live_formulas(tmp_path):
+    import openpyxl
+    from ple_harness.critic import Critic
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = "Alternatives"
+    ws.append(["a", "b", "total"]); ws.append([1, 2, "=A2+B2"])
+    wb.save(tmp_path / "study.xlsx")
+    plain = Critic(tmp_path, "Write study.xlsx with the schedule.", ["study.xlsx"]).review()
+    live = Critic(tmp_path, "Write study.xlsx. Direct cost must be formulas referencing the cells; a workbook written "
+                            "without cached values is acceptable.", ["study.xlsx"]).review()
+    pick = lambda iss: [i for i in iss if "no stored value" in i.problem]
+    assert pick(plain) and pick(plain)[0].severity == "major"
+    assert pick(live) and pick(live)[0].severity == "minor" and "KEEP them as formulas" in pick(live)[0].fix

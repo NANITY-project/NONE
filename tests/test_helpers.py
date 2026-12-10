@@ -149,3 +149,70 @@ def test_zip_packer_enforces_the_exact_file_list(tmp_path):
     with pytest.raises(ValueError, match="extra \\['extra.txt'\\]"):
         h.pack_zip(str(z2), [str(tmp_path / n) for n in ("a.md", "b.md", "extra.txt")], exact=["a.md", "b.md"])
     assert not z2.exists()                                                                   # nothing was written
+
+
+# ------------------------------------------------------------------ cheap hardening: sheets, write_xlsx formats, check_submission
+def test_write_xlsx_accepts_a_plain_list_of_rows_and_the_dict_form(tmp_path):
+    import openpyxl
+    f = tmp_path / "both.xlsx"
+    h.write_xlsx(str(f), {"As list": [["a", "b"], [1, 2], [3, 4]],
+                          "As dict": {"columns": ["a", "b"], "rows": [[5, 6]]}})
+    wb = openpyxl.load_workbook(f)
+    assert [[c.value for c in r] for r in wb["As list"].iter_rows()] == [["a", "b"], [1, 2], [3, 4]]
+    assert [[c.value for c in r] for r in wb["As dict"].iter_rows()] == [["a", "b"], [5, 6]]
+
+
+def test_write_xlsx_rejects_bad_list_forms(tmp_path):
+    with pytest.raises(ValueError, match="empty list"):
+        h.write_xlsx(str(tmp_path / "x.xlsx"), {"S": []})
+    with pytest.raises(ValueError, match="cells for"):
+        h.write_xlsx(str(tmp_path / "x.xlsx"), {"S": [["a", "b"], [1]]})
+    with pytest.raises(ValueError, match="list of rows or a dict"):
+        h.write_xlsx(str(tmp_path / "x.xlsx"), {"S": "nope"})
+
+
+def _workbook(path, sheets):
+    import openpyxl
+    wb = openpyxl.Workbook(); wb.remove(wb.active)
+    for name, rows in sheets.items():
+        ws = wb.create_sheet(name)
+        for r in rows:
+            ws.append(r)
+    wb.save(path)
+
+
+def test_thin_sheets_are_a_minor_warning_not_a_stub_failure(tmp_path):
+    from ple_harness.stubs import scan_path, xlsx_sheet_problems
+    f = tmp_path / "book.xlsx"
+    _workbook(f, {"Good": [["a"], [1]], "HeaderOnly": [["a", "b"]], "Blank": [[None, None], [" ", ""]]})
+    found = xlsx_sheet_problems(f, "book.xlsx")
+    assert any("'HeaderOnly'" in x for x in found) and any("'Blank'" in x for x in found)
+    assert not any("'Good'" in x for x in found)
+    assert scan_path(f, "book.xlsx") == []            # not a blocking stub finding
+    ok = tmp_path / "ok.xlsx"
+    _workbook(ok, {"Good": [["a"], [1]]})
+    assert xlsx_sheet_problems(ok, "ok.xlsx") == []
+
+
+def test_check_submission_script_reads_zips_and_folders(tmp_path):
+    import subprocess, sys, zipfile
+    root = Path(__file__).resolve().parent.parent
+    _workbook(tmp_path / "full.xlsx", {"S": [["a"], [1]]})
+    _workbook(tmp_path / "thin.xlsx", {"S": [["a"]]})
+    good, bad = tmp_path / "good.zip", tmp_path / "bad.zip"
+    with zipfile.ZipFile(good, "w") as z:
+        z.write(tmp_path / "full.xlsx", "out/full.xlsx")
+    with zipfile.ZipFile(bad, "w") as z:
+        z.write(tmp_path / "full.xlsx", "out/full.xlsx"); z.write(tmp_path / "thin.xlsx", "out/thin.xlsx")
+        z.writestr("out/empty.txt", "")
+    run = lambda p: subprocess.run([sys.executable, str(root / "check_submission.py"), str(p)], capture_output=True, text=True)
+    r_good, r_bad = run(good), run(bad)
+    assert r_good.returncode == 0 and "ok" in r_good.stdout
+    assert r_bad.returncode == 1 and "thin.xlsx: sheet 'S' has 1" in r_bad.stdout and "empty.txt: zip member is empty" in r_bad.stdout
+    assert run(tmp_path / "missing.zip").returncode == 2
+
+
+def test_writer_prompts_carry_the_one_sheet_at_a_time_rule():
+    from ple_harness import instructions as ins
+    for text in (ins.WRITER_SYSTEM, ins.RAW_STEP_SYSTEM):
+        assert "ONE sheet at a time" in text and "Never overwrite a deliverable that already holds data" in text

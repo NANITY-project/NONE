@@ -146,7 +146,6 @@ address you do not want public, and commit.
 | `ple_harness/engines/` | the calculators and the CAD tools |
 | `ple_harness/cli.py` | local-directory mode without the kit (`python -m ple_harness`) |
 | `scripts/presubmit.py` | pre-submit guard |
-| `colab_grade.py`, `local_ple.py` | the earlier reverse-engineered grader, not the official one |
 | `PLE_HARNESS_PLAN.md` | design notes |
 
 ## Engines (`ple_harness/engines/`)
@@ -192,3 +191,9 @@ against a fake evaluator, the engines, and regression tests for each bug found i
 
 Licence: MIT (`taskbridge.py`: Apache-2.0). The assumption status rules reimplement ideas from Project-Infinite (AGPLv3); no
 code was copied.
+
+## Pre-submit sanity check
+
+`python check_submission.py <submission.zip | folder | file.xlsx>` fails (exit 1) on any worksheet with fewer than 2 populated
+rows, any empty file and any empty zip member. It has its own reader and never touches grader code. The same sheet rule runs
+inside the harness as a minor (non-blocking) Critic warning, because some tasks legitimately want a one-row sheet.

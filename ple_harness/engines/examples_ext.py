@@ -104,3 +104,95 @@ _add(
             hand="E = 10000 x 0.25 / 0.95 = 2631.6 Wh; Ah = 2631.6 / (240 x 0.8) x 1.25 x 1.1 = 18.85",
             watch="runtime_h is in HOURS (15 minutes is 0.25). The aging, temperature and margin factors are multipliers of at least 1."),
 )
+
+
+# ---------------------------------------------------------------------------------- unit and input traps (batch 2)
+_add(
+    Example("min_ampacity_continuous",
+            "A feeder serves 40 A of continuous load and 10 A of non-continuous load. Minimum conductor / breaker rating before derating?",
+            {"i_continuous": 40, "i_noncontinuous": 10}, 60.0, "A",
+            hand="I_min = 1.25 x 40 + 10 = 50 + 10",
+            watch="The 125 percent applies to the continuous part only; the non-continuous part counts at 100 percent. "
+                  "Temperature and bundling correction come after this, via required_table_ampacity."),
+    Example("required_table_ampacity",
+            "60 A must be carried by a conductor with a temperature factor of 0.88 and a bundling (adjustment) factor of 0.8.",
+            {"i_required": 60, "temp_factor": 0.88, "adjust_factor": 0.8}, 85.2273, "A",
+            hand="I_table >= 60 / (0.88 x 0.8) = 60 / 0.704",
+            watch="The factors are fractions that DIVIDE the requirement. The result is the ampacity to look for in the task's table "
+                  "(then select_from_table), not the ampacity of the conductor you end up with. Factors come from the task's tables."),
+    Example("voltage_drop_cmil",
+            "100 A, three-phase 480 V, copper conductor of 41 740 circular mils (4 AWG), run of 250 ft. Voltage drop?",
+            {"current_a": 100, "length_ft": 250, "cmil": 41740, "material": "cu", "v_nominal": 480, "phases": 3}, 13.3825, "V",
+            outputs={"percent": 2.788},
+            hand="VD = sqrt(3) x 12.9 x 100 x 250 / 41740 = 558 590 / 41 740",
+            watch="length_ft is the one-way run, cmil is circular mils (NOT mm2), and phases must be 3 for a three-phase circuit "
+                  "(the default is 1). v_nominal is only used for the percent output."),
+    Example("transformer_full_load_current",
+            "A 500 kVA three-phase transformer with a 480 V secondary. Full-load secondary current?",
+            {"kva": 500, "v": 480, "phases": 3}, 601.4065, "A",
+            hand="I = 500 x 1000 / (sqrt(3) x 480)",
+            watch="kva is kVA (not VA, not kW) and v is the line-to-line voltage of the winding you want. Do each winding separately."),
+    Example("power_factor_correction",
+            "A 400 kW load runs at 0.78 power factor; the utility wants 0.95. Capacitor size?",
+            {"p_kw": 400, "pf_existing": 0.78, "pf_target": 0.95}, 189.4389, "kvar",
+            hand="Qc = 400 x (tan(acos 0.78) - tan(acos 0.95)) = 400 x (0.80228 - 0.32868)",
+            watch="p_kw is real power in kW, not kVA. Power factors are fractions (0.78, not 78). Check the capacitor against harmonics."),
+    Example("hvac_rules_ip",
+            "2000 cfm of supply air is heated by 20 F. Sensible load?",
+            {"kind": "sensible", "flow": 2000, "delta": 20}, 43200.0, "Btu/h", outputs={"tons": 3.6},
+            hand="Q = 1.08 x 2000 x 20",
+            watch="delta is in degrees F, not K: a 11 K rise is 19.8 F. The 1.08 assumes standard air at sea level; correct it for altitude. "
+                  "kind 'hydronic' takes gpm, not cfm."),
+    Example("sensible_heat_flow",
+            "1.0 m3/s of air is heated by 12 K. Heat rate?",
+            {"flow_m3s": 1.0, "dt_k": 12, "rho": 1.2, "cp_j_kgk": 1006}, 14486.4, "W",
+            hand="Q = rho x V x cp x dT = 1.2 x 1.0 x 1006 x 12",
+            watch="The defaults are for WATER (1000 kg/m3, 4186 J/kg K). For air you must pass rho and cp, otherwise the result is "
+                  "about 3500 times too large. Flow is m3/s (2000 cfm is 0.944)."),
+    Example("pipe_pressure_drop",
+            "0.01 m3/s of water at 20 C in a 100 mm steel pipe, 100 m long, roughness 0.046 mm, minor losses K = 5.",
+            {"flow_m3s": 0.01, "d_m": 0.1, "length_m": 100, "roughness_m": 4.6e-5, "rho": 998, "mu": 0.001, "k_minor": 5},
+            19861.48, "Pa", outputs={"velocity_m_s": 1.27324, "friction_factor": 0.0195522, "head_loss_m": 2.02937}, rtol=0.002,
+            hand="v = Q / (pi D^2 / 4) = 1.2732 m/s; Re = 127 069; Colebrook f = 0.019552; dP = (f L / D + K) rho v^2 / 2",
+            watch="d_m is the INSIDE diameter in metres (a '4 inch schedule 40' pipe is 0.1023 m, not 0.1016), roughness is in metres, "
+                  "mu is in Pa s (1 cP = 0.001), and the result is Pa, not kPa. k_minor is the SUM of fitting K values."),
+    Example("scs_runoff",
+            "4 in of rain on a catchment with curve number 80. Runoff depth?",
+            {"p": 4, "cn": 80, "units": "in"}, 2.0417, "in", outputs={"s": 2.5, "ia": 0.5},
+            hand="S = 1000/80 - 10 = 2.5; Ia = 0.2 x 2.5 = 0.5; Q = (4 - 0.5)^2 / (4 - 0.5 + 2.5) = 12.25 / 6",
+            watch="cn is the number itself (80, not 0.80). units must match p: pass mm with units = 'mm' for a depth in mm. "
+                  "The 0.2 initial-abstraction ratio is a default; some tasks specify 0.05."),
+    Example("rc_shear",
+            "300 x 500 mm effective section, f'c = 28 MPa, two-leg 10 mm stirrups (157 mm2) at 200 mm, fyt = 420 MPa. Design shear strength?",
+            {"fc_mpa": 28, "bw_mm": 300, "d_mm": 500, "av_mm2": 157, "fyt_mpa": 420, "s_mm": 200}, 224.8375, "kN",
+            outputs={"vc_kn": 134.9333, "vs_kn": 164.85},
+            hand="Vc = 0.17 sqrt(28) x 300 x 500 = 134.9 kN; Vs = 157 x 420 x 500 / 200 = 164.85 kN; phi Vn = 0.75 x 299.78",
+            watch="Inputs in mm, mm2 and MPa. av_mm2 is the area of ALL legs at one spacing (a two-leg stirrup doubles the bar area). "
+                  "The value already includes phi = 0.75 (the nominal parts are in outputs). Maximum Vs and minimum Av are separate checks."),
+    Example("snow_flat_roof",
+            "Ground snow 25 psf, Ce = 0.9, Ct = 1.0, Is = 1.0. Flat roof snow load?",
+            {"pg": 25, "ce": 0.9, "ct": 1.0, "is_factor": 1.0, "units": "psf"}, 20.0, "psf",
+            outputs={"pf_unminimised": 15.75, "minimum": 20.0},
+            hand="0.7 x 0.9 x 1.0 x 1.0 x 25 = 15.75 psf, below the minimum of 20 x Is = 20 psf because pg is above 20 psf",
+            watch="The minimum-value rule can govern, so use the returned value, not 0.7 Ce Ct Is pg. ce, ct and Is come from the task's "
+                  "tables. Drift, unbalanced and sliding snow are separate checks."),
+    Example("seismic_cs",
+            "SDS = 0.8 g, SD1 = 0.4 g, R = 3.5, Ie = 1.0, T = 0.8 s, TL = 6 s. Seismic response coefficient?",
+            {"sds": 0.8, "sd1": 0.4, "r": 3.5, "ie": 1.0, "t": 0.8, "tl": 6.0}, 0.142857, "-",
+            outputs={"cs_basic": 0.228571, "upper": 0.142857, "lower": 0.0352},
+            hand="basic = 0.8 / 3.5 = 0.2286; upper = SD1 / (T R / Ie) = 0.4 / (0.8 x 3.5) = 0.1429 governs; lower = 0.044 x 0.8 = 0.0352",
+            watch="The basic Cs is capped by the upper limit once T is long enough. T is in seconds and TL comes from the task's map. "
+                  "Base shear is Cs x W with W the effective seismic weight. The edition in the task decides the minimum Cs."),
+    Example("euler_buckling",
+            "Steel column, E = 200 GPa, I = 5.0e-6 m4 (500 cm4), length 4 m, pinned at both ends.",
+            {"e_pa": 200e9, "i_m4": 5e-6, "length_m": 4.0, "k": 1.0}, 616850.3, "N",
+            hand="Pcr = pi^2 x 200e9 x 5e-6 / (1.0 x 4)^2 = 9.8696 x 1e6 / 16",
+            watch="E in Pa (not GPa or MPa), I in m4 (1 cm4 = 1e-8 m4), result in N. k is the effective-length factor: 1.0 pinned-pinned, "
+                  "0.5 fixed-fixed, 2.0 cantilever. Elastic only; a stocky column is governed by yielding."),
+    Example("wind_kz",
+            "Kz at a mean roof height of 30 ft in Exposure C.",
+            {"z": 30, "exposure": "C", "units": "ft"}, 0.98225, "-",
+            hand="Kz = 2.01 x (30 / 900)^(2 / 9.5) = 2.01 x 0.4887",
+            watch="z is in feet unless units = 'm'. Below 15 ft the 15 ft value is used. Exposure is the letter the task assigns; "
+                  "the task's own table value governs if it differs slightly."),
+)

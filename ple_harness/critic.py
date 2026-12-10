@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
-from .stubs import scan_path
+from .stubs import scan_path, xlsx_sheet_problems
 from .tables import Row
 
 PER_FILE_CHARS = 9_000
@@ -608,6 +608,11 @@ def cited_value_issues(rows: list[Row], read: Callable[[str], bytes], limit: int
 RANK = {"blocker": 0, "major": 1, "minor": 2}
 
 
+# a task that demands live formulas (and may say that a workbook without cached values is fine) must not be told to paste values
+FORMULAS_REQUIRED = re.compile(r"\blive formulas?\b|\bmust be formulas\b|\bwithout cached values\b|\brecalculates? the workbook\b|"
+                               r"\bformulas? referencing\b|\bnot hard-?coded\b", re.I)
+
+
 class Critic:
     """Deterministic review of the deliverables. `review()` returns every finding; `blocking()` the ones that matter."""
 
@@ -653,6 +658,9 @@ class Critic:
             for f in scan_path(p, rel):
                 if "placeholder text" not in f:           # those are reported by the inspection already
                     out.append(Issue("major", "completeness", rel, f))
+            if p.suffix.lower() in (".xlsx", ".xlsm"):    # thin sheets only warn: some tasks do want a one-row sheet
+                for f in xlsx_sheet_problems(p, rel):
+                    out.append(Issue("minor", "completeness", rel, f))
         return out
 
     REPORT_EXT = {"pdf", "md", "docx", "txt"}
@@ -693,6 +701,12 @@ class Critic:
             issues += naming_issues(self.spec, produced, self.inputs) + self._final_message_issues(produced) + self._stub_issues() + self._thin_issues()
         except Exception as e:                            # a reviewer bug must never crash or block the run
             return [Issue("minor", "format", "critic", f"the review itself failed: {e!r}"[:200])]
+        if FORMULAS_REQUIRED.search(self.spec):
+            for i in issues:
+                if "formula cells have no stored value" in i.problem:
+                    i.severity = "minor"
+                    i.fix = ("the task asks for live formulas: KEEP them as formulas (never replace them with pasted values); "
+                             "an uncalculated workbook is acceptable when the task says so")
         return issues
 
     @staticmethod

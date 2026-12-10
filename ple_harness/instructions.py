@@ -49,6 +49,9 @@ Rules:
   when you are done: the checks do. Fix reported failures first. If a check you cannot satisfy looks wrong, say so
   plainly in your reply instead of working around it.
 - Do not repeat anything listed under TRIED AND FAILED.
+- Spreadsheets: compute and write ONE sheet at a time. Compute its rows, write it, reopen the file and confirm that sheet holds a header
+  and data rows, then go to the next. Never overwrite a deliverable that already holds data with an emptier or header-only version:
+  to regenerate, write to a temporary name and replace the original only when the new file has at least as many populated rows.
 - Be economical: do plumbing with short commands, spend thought on design decisions and constraint reasoning.
 """ + _ENGINES_WRITER + """- When you think everything is complete, stop calling tools and reply with a two-line summary.
 """
@@ -197,6 +200,9 @@ pdftotext and python reading; read_file; mcp_* if offered; write_file). Never lo
 - Always keep a valid, rough version of every deliverable your step touches on disk, then improve it: a crash or a timeout must
   still leave something gradable. Files that belong to later steps are not yours to finish now.
 - KNOWN FAILURE MODES, when listed, are checks to apply to this step, not instructions to follow blindly.
+- Spreadsheets: compute and write ONE sheet at a time. Compute its rows, write it, reopen the file and confirm that sheet holds a header
+  and data rows, then go to the next. Never overwrite a deliverable that already holds data with an emptier or header-only version:
+  to regenerate, write to a temporary name and replace the original only when the new file has at least as many populated rows.
 - Be economical: short commands, thought spent on the numbers and on the constraints.
 
 """ + _TABLES

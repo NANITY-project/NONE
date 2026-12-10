@@ -410,3 +410,26 @@ def test_p1_the_helper_module_is_copied_into_the_container_and_imports_there(tmp
         def write(self, path, data):
             raise OSError("read-only")
     assert push_helpers(Broken(tmp_path)) == ""
+
+
+def test_the_calculators_are_copied_into_the_container_and_work_in_a_script(tmp_path):
+    from ple_harness.entry import push_engines
+
+    class Box(LocalRemote):
+        def write(self, path, data):
+            dest = Path(path.replace("/tmp/", str(tmp_path) + "/"))
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(data)
+            return len(data)
+    note = push_engines(Box(tmp_path))
+    assert "ple_engines" in note and "formulas only" in note
+    code = ("import sys; sys.path.insert(0, %r); from ple_engines import value, call, REGISTRY\n"
+            "print(round(value('three_phase_current', p_w=75000, v_ll=400, pf=0.85, eff=0.92), 2), len(REGISTRY) > 100)\n"
+            "print(sum(value('euler_buckling', e_pa=200e9, i_m4=5e-6, length_m=l, k=1.0) > 0 for l in (3, 4, 5)))") % str(tmp_path)
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, cwd=str(tmp_path))
+    assert out.stdout.split() == ["138.43", "True", "3"], out.stderr
+
+    class Broken(LocalRemote):
+        def write(self, path, data):
+            raise OSError("read-only")
+    assert push_engines(Broken(tmp_path)) == ""

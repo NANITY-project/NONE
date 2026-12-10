@@ -33,7 +33,7 @@ from .division import (DivisionResult, Repair, Tally, budgeted, complete_decisio
 from .failures import render as render_failures
 from .failures import retrieve
 from .grade import SideGrade, empty_root, grade_side, mark_unsupported, unverified_quantities, write_verifiers
-from .instructions import ENGINE_STEP_SYSTEM, RAW_STEP_SYSTEM
+from .instructions import ENGINE_STEP_SYSTEM, RAW_STEP_SYSTEM, _ENGINES_ON
 from .llm import LLMClient, LLMError
 from .plan import Plan, run_planner, single_step_plan
 from .remote import Mirror, Remote, RemoteToolbox
@@ -167,6 +167,30 @@ HELPERS_NOTE = ("Helper module (already in the container; import it, do not rewr
                 "h.compare_extents(ifc=..., dxf=..., scan=...) (do the sources agree?). "
                 "BUILDERS: h.write_xlsx, h.write_dxf, h.write_pdf, h.pack_zip(path, files, exact=[...]). "
                 "Measure the real files with the readers; never guess a dimension from raw text.")
+
+
+ENGINES_DIR = "/tmp/ple_engines"
+ENGINES_NOTE = ("Calculators for your own scripts (pure Python, already in the container): "
+                "import sys; sys.path.insert(0, '/tmp'); from ple_engines import value, require, output, call, search, describe. "
+                "value('three_phase_current', p_w=..., v_ll=..., pf=...) returns the number, require(...)['value'] likewise, "
+                "output(name, key, **inputs) a secondary result. Use them in loops (many footings, cables, members) instead of one "
+                "tool call each. They hold formulas only, never code tables: read tables from the task.")
+
+
+def push_engines(remote: Remote) -> str:
+    """Copy the calculator package into the task container as /tmp/ple_engines (stdlib only, relative imports), so a script can
+    loop over dozens of members. The note for the environment text, or '' if switched off or it could not be copied."""
+    if not _ENGINES_ON:
+        return ""
+    src = Path(__file__).parent / "engines"
+    try:
+        for f in sorted(src.glob("*.py")):
+            remote.write(f"{ENGINES_DIR}/{f.name}", f.read_text(encoding="utf-8"))
+    except remote.fatal:
+        raise
+    except Exception:
+        return ""
+    return ENGINES_NOTE
 
 
 def push_helpers(remote: Remote) -> str:
@@ -339,6 +363,9 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
     helpers = push_helpers(remote)
     if helpers:
         env_note += "\n" + helpers
+    engines_note = push_engines(remote)             # the engine division may script with them; RAW only when it is the sole worker
+    engine_env = env_note + ("\n" + engines_note if engines_note else "")
+    raw_env = engine_env if mode != "full" else env_note
 
     def usable_left() -> float | None:
         left = remote.time_left()
@@ -369,7 +396,7 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
         engine_left = budgeted(usable_left, ENGINE_SHARE)
         out.engine = run_division("engine division", client, engine_tools, ENGINE_STEP_SYSTEM, instruction, brief, steps,
                                   cfg.effort_for("design"), tally=tally, time_left=engine_left, trace=trace, log=log,
-                                  extra_for_step=lambda step: env_note)
+                                  extra_for_step=lambda step: engine_env)
         if out.engine.usable and out.engine.stop == "done":
             try:
                 items = run_checklist(client, engine_tools, instruction, brief, out.engine.inputs, out.engine.results,
@@ -385,7 +412,7 @@ def solve_blocking(remote: Remote, cfg: Config, client: LLMClient, root: Path) -
 
     def failures_for(step: str) -> str:
         found = retrieve(step)
-        return env_note + ("\n\nKNOWN FAILURE MODES FOR THIS STEP\n" + render_failures(found) if found else "")
+        return raw_env + ("\n\nKNOWN FAILURE MODES FOR THIS STEP\n" + render_failures(found) if found else "")
 
     out.raw = run_division("RAW division", client, raw_tools, RAW_STEP_SYSTEM, instruction, brief, steps,
                            cfg.effort_for("design"), tally=tally, time_left=budgeted(usable_left, RAW_SHARE), trace=trace,

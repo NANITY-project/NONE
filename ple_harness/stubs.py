@@ -77,6 +77,33 @@ def _office_text(path: Path) -> str:
     return "\n".join(parts)
 
 
+MIN_SHEET_ROWS = 2      # a header plus at least one data row
+
+
+def xlsx_sheet_problems(path: Path, name: str, min_rows: int = MIN_SHEET_ROWS) -> list[str]:
+    """One finding per worksheet with fewer than `min_rows` populated rows (header-only and empty sheets). Never raises."""
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True)
+    except Exception:
+        return []
+    out: list[str] = []
+    try:
+        for ws in wb.worksheets:
+            n = 0
+            for row in ws.iter_rows(values_only=True):
+                if any(c is not None and str(c).strip() != "" for c in row):
+                    n += 1
+                    if n >= min_rows:
+                        break
+            if n < min_rows:
+                out.append(f"{name}: sheet {ws.title!r} has {n} populated row(s); every sheet needs a header and at least "
+                           f"{min_rows - 1} data row(s), compute and write it")
+    finally:
+        wb.close()
+    return out
+
+
 def _xlsx_text(path: Path) -> str:
     import openpyxl
     wb = openpyxl.load_workbook(path, read_only=True)

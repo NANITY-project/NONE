@@ -21,18 +21,31 @@ from pathlib import Path
 
 
 # ====================================================================================================== builders
+def _sheet_columns_rows(name: str, spec) -> tuple[list, list]:
+    """A sheet is either {"columns": [...], "rows": [[...], ...]} or a plain list of rows whose first row is the header."""
+    if isinstance(spec, dict):
+        return list(spec.get("columns") or []), list(spec.get("rows") or [])
+    if isinstance(spec, (list, tuple)):
+        if not spec:
+            raise ValueError(f"write_xlsx: sheet {name!r} is an empty list; give a header row and the data rows")
+        return list(spec[0]), [list(r) for r in spec[1:]]
+    raise ValueError(f"write_xlsx: sheet {name!r} must be a list of rows or a dict with 'columns' and 'rows', got {type(spec).__name__}")
+
+
 def write_xlsx(path: str, sheets: dict) -> str:
-    """sheets = {"Sheet name": {"columns": ["A", "B"], "rows": [[1, 2], ...]}}. Sheet names and column headers are written
-    exactly as given (a task that names a worksheet or a header means it literally); the file is reopened to confirm."""
+    """sheets = {"Sheet name": {"columns": ["A", "B"], "rows": [[1, 2], ...]}} or {"Sheet name": [["A", "B"], [1, 2], ...]}
+    (a plain list of rows, the first row being the header). Sheet names and column headers are written exactly as given
+    (a task that names a worksheet or a header means it literally); the file is reopened to confirm."""
     import openpyxl
     if not sheets:
         raise ValueError("write_xlsx: no sheets")
     wb = openpyxl.Workbook()
     wb.remove(wb.active)
+    headers: dict = {}
     for name, spec in sheets.items():
         if len(name) > 31 or re.search(r"[\[\]:*?/\\]", name):
             raise ValueError(f"write_xlsx: {name!r} is not a valid sheet name (31 characters, none of []:*?/\\)")
-        cols, rows = list(spec.get("columns") or []), list(spec.get("rows") or [])
+        cols, rows = _sheet_columns_rows(name, spec)
         if not cols:
             raise ValueError(f"write_xlsx: sheet {name!r} has no columns")
         ws = wb.create_sheet(name)
@@ -41,12 +54,13 @@ def write_xlsx(path: str, sheets: dict) -> str:
             if len(r) != len(cols):
                 raise ValueError(f"write_xlsx: a row of sheet {name!r} has {len(r)} cells for {len(cols)} columns: {list(r)[:4]}")
             ws.append(list(r))
+        headers[name] = cols
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     wb.save(path)
     back = openpyxl.load_workbook(path)
-    for name, spec in sheets.items():
+    for name, cols in headers.items():
         got = [c.value for c in back[name][1]]
-        if got != list(spec["columns"]):
+        if got != cols:
             raise ValueError(f"write_xlsx: sheet {name!r} headers did not survive: {got}")
     return path
 
