@@ -1,4 +1,5 @@
 # NANITY PLE harness (NONE)
+**DISCONTINUED TO FOCUS ON NECTAR 8 MODEL**
 
 An entry for the PLE competition (github.com/google-research/ple): a WebSocket harness that drives one model through
 each task. Nothing in it names a task, a discipline or a file. Everything comes from the task text and the project
