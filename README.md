@@ -146,6 +146,8 @@ address you do not want public, and commit.
 | `ple_harness/engines/` | the calculators and the CAD tools |
 | `ple_harness/cli.py` | local-directory mode without the kit (`python -m ple_harness`) |
 | `scripts/presubmit.py` | pre-submit guard |
+| `ple_harness/engines/library/` | the offline formula library, one module per field |
+| `CALCULATORS.md`, `scripts/catalog.py` | generated list of every calculator |
 | `PLE_HARNESS_PLAN.md` | design notes |
 
 ## Engines (`ple_harness/engines/`)
@@ -153,11 +155,12 @@ address you do not want public, and commit.
 Two deterministic engines the model calls instead of doing arithmetic itself. Standard library only (`pint` is used for
 unit conversion when present, with a built-in fallback table).
 
-- **Engine 1, engineering**: 106 calculators across `general`, `structural`, `civil`, `electrical` and `mechanical`. Each
+- **Engine 1, engineering**: calculators across `general`, `structural`, `civil`, `electrical`, `mechanical`, `robotics` and `controls`
+  (machine design, trusses, continuous beams and critical path included). Each
   has a formula, inputs with units, a source, a "use when" and caveats, and returns the value, a step trace and warnings.
-  19 **method cards** say which calculators to use, and in what order, for a situation.
+  Its **method cards** say which calculators to use, and in what order, for a situation.
 - **Engine 2, CAD**: signed dimension deviation, box and pipe/duct clearance, clash matrix, tolerance stacks, polygon
-  tests, hole and edge spacing, and readers for ASCII DXF and STL.
+  tests, hole and edge spacing, readers for ASCII DXF and STL, and revision checks (DXF diff, schedule diff, tag cross-check).
 - **Rule: formulas only.** No code tables (ampacities, wind or seismic factors, soil values, standard sizes) and no
   edition of any standard are stored. They are inputs taken from the task's own documents.
 - **Model-facing:** `engine_search(query)` and `engine_call(name, args_json)`. **Verifier-facing:** verifier scripts can
@@ -165,6 +168,8 @@ unit conversion when present, with a built-in fallback table).
 - **Adding a calculator:** write a function with the `@calc(...)` decorator in the right discipline file, add a test with a
   worked or textbook value, and list it in a card's `uses` if it belongs to a procedure. A test fails if a card names a
   calculator that does not exist.
+  New single formulas go in `engines/library/` with `formula(...)`, which registers the example too; then run
+  `python scripts/catalog.py`.
 
 ## Tests
 

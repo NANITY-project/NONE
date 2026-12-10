@@ -30,7 +30,7 @@ def _spec(name: str, description: str, properties: dict, required: list[str]) ->
 
 ENGINE_SPECS = [
     _spec("engine_search",
-          "Search the engineering engines: deterministic calculators (structural, civil, electrical, mechanical, general units/margins) "
+          "Search the engineering engines: deterministic calculators (structural, civil, electrical, mechanical, robotics, controls, general units/margins) "
           "and CAD/geometry checks (dimension deviation, clearances, clashes, DXF and STL measurement), plus method cards that say "
           "which calculators to use in which situation. Empty query lists disciplines; an exact name returns full details.",
           {"query": {"type": "string", "description": "topic words, a discipline name, or an exact calculator/card name"}}, ["query"]),

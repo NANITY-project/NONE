@@ -184,8 +184,8 @@ def push_engines(remote: Remote) -> str:
         return ""
     src = Path(__file__).parent / "engines"
     try:
-        for f in sorted(src.glob("*.py")):
-            remote.write(f"{ENGINES_DIR}/{f.name}", f.read_text(encoding="utf-8"))
+        for f in sorted(src.rglob("*.py")):
+            remote.write(f"{ENGINES_DIR}/{f.relative_to(src).as_posix()}", f.read_text(encoding="utf-8"))
     except remote.fatal:
         raise
     except Exception:
